@@ -1,7 +1,9 @@
 // botw360 platform layer for the Xbox 360 (xSDK, Xenon in 32-bit mode). platform.h has the contracts.
 //
-// Guest memory is identity-mapped (ppc.h PPC_GUEST_OFFSET 0): the window 0x08000000 .. 0x10000000 + MEM2 is reserved
-// first thing (xsdk_title_preheap, before xsdk's heap takes address space) and committed where it is first touched:
+// Guest memory is identity-mapped (ppc.h PPC_GUEST_OFFSET 0), in mem.h's layout B: the window 0x08000000 ..
+// 0x10000000 + MEM2 and the overlay arena after it, in the title's 4 KB-page space, and MEM2's default heap in the
+// 64 KB-page space from 0x40000000. They are reserved first thing (xsdk_title_preheap, before xsdk's heap takes
+// address space) and committed where they are first touched:
 // the fault handler commits 64 KB and the access runs again. That is forever360's design (its rehost_xsdk.c, proved on
 // hardware: hw10-hw53), cut down to what botw360's runtime needs. Kernel calls on guest buffers touch the pages first
 // (mem_touch, xsdk_file_buffer_hook): the kernel's own access to a reserved page fails the call instead of faulting.
@@ -10,7 +12,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../../src/input/input.h"
 #include "../../src/mem.h"
+#include "../../src/pager.h"
 
 #include <pthread.h>
 
@@ -27,24 +31,30 @@ extern "C" {
 }
 
 // xsdk's heap (newlib sbrk, the runtime's own allocations) from 0x00810000 up to this, below the guest window
-// (tools/xsdk/patches/0002-heap-reserve-limit.patch), in 64 KB pages where it can (0009-heap-large-pages).
+// (tools/xsdk/patches/0002-heap-reserve-limit.patch), in 4 KB pages: the 64 KB-page space (0009-heap-large-pages) is
+// the game's heap's. A 64 KB-page reservation with no address starts at 0x40000000 (forever360's 48 MB heap took
+// 0x40000000-0x43000000 on hardware and its next one came at 0x43000000).
 extern "C" const uint32_t xsdk_heap_reserve_limit = 0x07700000u;  // ends 0x07F10000
-extern "C" const uint32_t xsdk_heap_large_pages = 1;
+extern "C" const uint32_t xsdk_heap_large_pages = 0;
 
 namespace {
 constexpr uint32_t kLow = mem::kWindow;  // runtime area, locked cache, MEM1, foreground bucket
 constexpr uint32_t kLowSize = mem::kMem2 - mem::kWindow;
-// MEM2 and the overlay arena after it, as large as the title's 4 KB-page address space allows (it ends at 0x2FFF0000):
-// pages come as the game touches them, so what counts is the memory touched, not this.
-constexpr uint32_t kMem2Max = 0x1FF00000u;
+// MEM2 (the RPX's data) and the overlay arena after it; the title's 4 KB-page address space ends at 0x2FFF0000.
+constexpr uint32_t kMid = mem::kMem2, kMidSize = mem::kMem2LoSize + mem::kOverlaySize;
+static_assert(kMid + kMidSize <= 0x2FFF0000u, "MEM2 and the overlay arena fit the title's 4 KB-page space");
+// MEM2's default heap: from 0x40000000, as much as reserves of the 768 MB below the kernel's thread stacks
+// (0x70000000); pages come as the game touches them, so what counts is the memory touched, not this.
+constexpr uint32_t kHeap = 0x40000000u, kHeapMax = 0x30000000u, kHeapMin = 0x10000000u;
+uint32_t s_heap_size;
 constexpr uint32_t kChunk = 0x10000u;
 
 int s_large_test = -1;  // 64 KB pages: -1 not run, 0 failed, 1 passed
-bool s_large[2];
-NTSTATUS s_status[2];
+bool s_large[3];
+NTSTATUS s_status[3];
 volatile uint32_t s_demand_commits, s_commit_failures, s_in_fault;
 
-bool in_window(uint32_t a) { return a >= kLow && a < mem::kMem2 + kMem2Max; }
+bool in_window(uint32_t a) { return (a >= kLow && a < kMid + kMidSize) || (a >= kHeap && a - kHeap < s_heap_size); }
 
 void large_selftest() {
     void* b = nullptr;
@@ -64,7 +74,7 @@ void large_selftest() {
     (void)NtFreeVirtualMemory(&f, &fs, MEM_RELEASE, 0);
 }
 
-bool large_at(uint32_t a) { return a < mem::kMem2 ? s_large[0] : s_large[1]; }
+bool large_at(uint32_t a) { return a < kMid ? s_large[0] : a < kHeap ? s_large[1] : s_large[2]; }
 
 bool commit_chunk(uint32_t a) {
     void* base = (void*)(uintptr_t)(a & ~(kChunk - 1));
@@ -125,7 +135,7 @@ int32_t fault_handler(uint32_t first, uint32_t, uint32_t, uint32_t) {
     const uint32_t code = rd32(rec), nparams = rd32(rec + 16);
     const uint32_t p0 = nparams > 0 ? rd32(rec + 20) : 0, p1 = nparams > 1 ? rd32(rec + 24) : 0;
     const uint32_t iar = rd32(ctx + 0x08), lr = rd32(ctx + 0x0C);
-    if (code == 0xC0000005u && nparams > 1 && !s_in_fault && demand_commit(p1)) {
+    if (code == 0xC0000005u && nparams > 1 && !s_in_fault && (pager::fault(p1) || demand_commit(p1))) {
         if (iar != s_loop_iar || p1 != s_loop_addr) {
             s_loop_iar = iar;
             s_loop_addr = p1;
@@ -163,7 +173,7 @@ int32_t fault_handler(uint32_t first, uint32_t, uint32_t, uint32_t) {
 extern "C" void xsdk_title_preheap(void);
 extern "C" void xsdk_title_preheap(void) {
     large_selftest();
-    const struct { uint32_t addr, size; } r[2] = {{kLow, kLowSize}, {mem::kMem2, kMem2Max}};
+    const struct { uint32_t addr, size; } r[2] = {{kLow, kLowSize}, {kMid, kMidSize}};
     for (int i = 0; i < 2; i++) {
         void* base = (void*)(uintptr_t)r[i].addr;
         uint32_t size = r[i].size;
@@ -176,6 +186,17 @@ extern "C" void xsdk_title_preheap(void) {
         }
         if (!s_large[i]) s_status[i] = NtAllocateVirtualMemory(&base, &size, MEM_RESERVE, PAGE_READWRITE, 0);
     }
+    // the heap: only 64 KB pages exist there
+    for (uint32_t want = kHeapMax; want >= kHeapMin; want -= 0x01000000u) {
+        void* base = (void*)(uintptr_t)kHeap;
+        uint32_t size = want;
+        s_status[2] = NtAllocateVirtualMemory(&base, &size, MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE, 0);
+        if (NT_SUCCESS(s_status[2]) && (uintptr_t)base == kHeap) {
+            s_large[2] = true;
+            s_heap_size = want;
+            break;
+        }
+    }
 }
 
 // xsdk patch 0006: a file read's or write's buffer just before the kernel takes it. A guest page the game never
@@ -184,19 +205,26 @@ extern "C" void xsdk_title_preheap(void) {
 extern "C" void xsdk_file_buffer_hook(const void* buffer, size_t length_bytes);
 extern "C" void xsdk_file_buffer_hook(const void* buffer, size_t length_bytes) {
     const uint32_t a = (uint32_t)(uintptr_t)buffer;
-    if (length_bytes && in_window(a)) plat::mem_touch(a, length_bytes, false);
+    if (!length_bytes || !in_window(a)) return;
+    pager::kernel_access(a, length_bytes);  // in, and kept while the call runs
+    plat::mem_touch(a, length_bytes, false);
 }
 
 namespace plat {
-// The game's MEM2 is the reserved range less the overlay arena at its top (mem.h kOverlay).
-static_assert(mem::kOverlay == mem::kMem2 + kMem2Max - mem::kOverlaySize, "the overlay arena ends the MEM2 reservation");
-uint32_t mem2_size() { return kMem2Max - mem::kOverlaySize; }
+uint32_t mem2_size() { return mem::kMem2LoSize; }
+
+void heap_region(uint32_t* base, uint32_t* size) {
+    *base = s_heap_size ? kHeap : 0;
+    *size = s_heap_size;
+}
 
 void mem_init() {
-    xsdk_log_write("[mem] 64 KB pages: self-test %s; window %08X +%X %s (0x%08X), MEM2 %08X +%X %s (0x%08X)",
+    xsdk_log_write("[mem] 64 KB pages: self-test %s; window %08X +%X %s (0x%08X), MEM2 and overlay arena %08X +%X %s "
+                   "(0x%08X), MEM2's heap %08X +%u MB %s (0x%08X)",
                    s_large_test == 1 ? "passed" : "FAILED", (unsigned)kLow, (unsigned)kLowSize,
-                   s_large[0] ? "large" : "4 KB", (unsigned)s_status[0], (unsigned)mem::kMem2, (unsigned)kMem2Max,
-                   s_large[1] ? "large" : "4 KB", (unsigned)s_status[1]);
+                   s_large[0] ? "large" : "4 KB", (unsigned)s_status[0], (unsigned)kMid, (unsigned)kMidSize,
+                   s_large[1] ? "large" : "4 KB", (unsigned)s_status[1], (unsigned)kHeap, (unsigned)(s_heap_size >> 20),
+                   s_heap_size ? "reserved" : "NOT RESERVED", (unsigned)s_status[2]);
 }
 
 bool mem_touch(uint32_t addr, size_t bytes, bool) {
@@ -206,6 +234,184 @@ bool mem_touch(uint32_t addr, size_t bytes, bool) {
 }
 
 uint64_t mem_committed() { return (uint64_t)s_demand_commits * kChunk; }
+
+// ---- paging (platform.h, pager.cpp) -------------------------------------------------------------------------------
+bool chunk_commit(uint32_t a) { return commit_chunk(a); }
+bool chunk_decommit(uint32_t a) {
+    void* base = (void*)(uintptr_t)a;
+    uint32_t size = kChunk;
+    return NT_SUCCESS(NtFreeVirtualMemory(&base, &size, MEM_DECOMMIT, 0));
+}
+bool chunk_protect(uint32_t a, int access) {
+    void* base = (void*)(uintptr_t)a;
+    uint32_t size = kChunk, old = 0;
+    const uint32_t p = access == 2 ? PAGE_READWRITE : access == 1 ? PAGE_READONLY : PAGE_NOACCESS;
+    return NT_SUCCESS(NtProtectVirtualMemory(&base, &size, p, &old, 0));
+}
+// One view of memory: the chunk is committed and filled with every other thread stopped (world_stop, below). Nothing
+// in the stop logs or takes an xsdk lock: a stopped thread may hold one.
+bool chunk_fill(uint32_t a, const void* src) {
+    world_stop();
+    const bool ok = commit_chunk(a);
+    if (ok) memcpy((void*)(uintptr_t)a, src, kChunk);
+    world_start();
+    return ok;
+}
+
+// Stopping the world: NtSuspendThread (xboxkrnl 0xFC) and NtResumeThread (0xF5) on every registered thread. A
+// suspension is an APC: it takes hold as the thread next enters the kernel, takes an interrupt or is switched in, and a
+// thread inside a kernel call finishes it first (so no stopped thread holds a kernel lock the pager's calls need).
+// To know it took hold, a spinner thread at the top priority on each other hardware thread runs once after the
+// suspensions are queued: it switches out whatever ran there, and that thread meets its suspension before it runs
+// title code again. The pager still compares what it copied before it decommits (pager.cpp evict).
+namespace {
+HANDLE s_spin_ev[XSDK_HARDWARE_THREADS];
+volatile uint32_t s_spin_seen;
+bool s_spin_up = false;
+uint32_t s_spin_late = 0;  // stops that went on without every spinner (a thread above them held its hardware thread)
+
+uint32_t spinner(void* v) {
+    const uint32_t hw = (uint32_t)(uintptr_t)v;
+    for (;;)
+        if (NT_SUCCESS(NtWaitForSingleObjectEx(s_spin_ev[hw], USER_MODE, 0, nullptr)))
+            __atomic_fetch_add(&s_spin_seen, 1u, __ATOMIC_RELEASE);
+    return 0;
+}
+
+void spinners_start() {
+    for (uint32_t hw = 0; hw < XSDK_HARDWARE_THREADS; hw++)
+        if (!NT_SUCCESS(NtCreateEvent(&s_spin_ev[hw], nullptr, SYNCHRONIZATION_EVENT, 0))) return;
+    for (uint32_t hw = 0; hw < XSDK_HARDWARE_THREADS; hw++) {
+        HANDLE h = 0;
+        if (!NT_SUCCESS(xsdk_thread_create_on(&h, 16 * 1024, spinner, (void*)(uintptr_t)hw, hw))) return;
+        (void)xsdk_thread_set_priority(h, XSDK_PRIORITY_MAX, nullptr);
+    }
+    s_spin_up = true;
+}
+
+// Every other hardware thread has switched to its spinner once.
+void spinners_sweep() {
+    if (!s_spin_up) return;
+    const uint32_t me = xsdk_thread_hardware_thread();
+    uint32_t want = 0;
+    __atomic_store_n(&s_spin_seen, 0u, __ATOMIC_RELEASE);
+    for (uint32_t hw = 0; hw < XSDK_HARDWARE_THREADS; hw++)
+        if (hw != me) {
+            (void)NtSetEvent(s_spin_ev[hw], nullptr);
+            want++;
+        }
+    // a spinner a few microseconds away; one held off by a thread above it, up to that thread's next wait
+    for (uint32_t i = 0; __atomic_load_n(&s_spin_seen, __ATOMIC_ACQUIRE) < want; i++) {
+        if (i >= 20000) {  // ~20 ms: go on as the plain suspension would
+            s_spin_late++;
+            return;
+        }
+        if (i >= 64) (void)xsdk_thread_sleep(0);
+    }
+}
+
+typedef NTSTATUS (*SuspendFn)(HANDLE thread, uint32_t* previous_count);
+SuspendFn s_suspend, s_resume;
+constexpr int kMaxThreads = 512;
+HANDLE s_th[kMaxThreads];
+pthread_t s_pt[kMaxThreads];
+volatile uint32_t s_th_used[kMaxThreads];
+volatile uint32_t s_th_lock;
+pthread_key_t s_th_key;
+bool s_resumed[kMaxThreads];
+
+void th_lock() {
+    while (__atomic_exchange_n(&s_th_lock, 1u, __ATOMIC_ACQUIRE)) (void)xsdk_thread_sleep(0);
+}
+void th_unlock() { __atomic_store_n(&s_th_lock, 0u, __ATOMIC_RELEASE); }
+void th_detach(void* v) {
+    const int i = (int)(intptr_t)v - 1;
+    th_lock();
+    if (i >= 0 && i < kMaxThreads) s_th_used[i] = 0;
+    th_unlock();
+}
+}  // namespace
+
+void thread_attach() {
+    static bool once = [] {
+        HANDLE kernel = 0;
+        void* f = nullptr;
+        if (XexGetModuleHandle("xboxkrnl.exe", &kernel) == 0) {
+            if (XexGetProcedureAddress(kernel, 0xFC, &f) >= 0) s_suspend = (SuspendFn)f;
+            if (XexGetProcedureAddress(kernel, 0xF5, &f) >= 0) s_resume = (SuspendFn)f;
+        }
+        pthread_key_create(&s_th_key, th_detach);
+        spinners_start();
+        xsdk_log_write("[pager] NtSuspendThread %s, NtResumeThread %s, spinners %s", s_suspend ? "found" : "MISSING",
+                       s_resume ? "found" : "MISSING", s_spin_up ? "up" : "NOT STARTED");
+        return true;
+    }();
+    (void)once;
+    if (pthread_getspecific(s_th_key)) return;
+    th_lock();
+    for (int i = 0; i < kMaxThreads; i++)
+        if (!s_th_used[i]) {
+            s_pt[i] = pthread_self();
+            s_th[i] = xsdk_pthread_handle(s_pt[i]);
+            s_th_used[i] = 1;
+            pthread_setspecific(s_th_key, (void*)(intptr_t)(i + 1));
+            break;
+        }
+    th_unlock();
+}
+
+void world_stop() {
+    th_lock();
+    const pthread_t self = pthread_self();
+    for (int i = 0; i < kMaxThreads; i++) {
+        uint32_t prev = 0;
+        s_resumed[i] = s_th_used[i] && s_suspend && s_resume && !pthread_equal(s_pt[i], self) &&
+                       NT_SUCCESS(s_suspend(s_th[i], &prev));
+    }
+    spinners_sweep();
+}
+
+uint32_t world_stop_late() { return s_spin_late; }
+
+void world_start() {
+    for (int i = 0; i < kMaxThreads; i++) {
+        uint32_t prev = 0;
+        if (s_resumed[i]) (void)s_resume(s_th[i], &prev);
+        s_resumed[i] = false;
+    }
+    th_unlock();
+}
+
+// The swap file, by the kernel's own calls: no xsdk lock is taken in a fault (a thread may fault holding one).
+namespace {
+HANDLE s_swap = 0;
+}
+bool swap_open(const char* path) {
+    char k[256];
+    size_t n = 0;
+    for (const char* p = path; *p && n + 1 < sizeof k; p++) k[n++] = *p == '/' ? '\\' : *p;
+    k[n] = 0;
+    ANSI_STRING name = {(uint16_t)n, (uint16_t)(n + 1), k};
+    OBJECT_ATTRIBUTES attributes = {OB_DOS_DEVICES, &name, 0};
+    IO_STATUS_BLOCK io;
+    const NTSTATUS st = NtCreateFile(&s_swap, (uint32_t)GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &attributes, &io,
+                                     nullptr, FILE_ATTRIBUTE_NORMAL, 0, FILE_OVERWRITE_IF,
+                                     FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
+    if (!NT_SUCCESS(st)) {
+        xsdk_log_write("[pager] swap file %s: NtCreateFile 0x%08X", k, (unsigned)st);
+        s_swap = 0;
+        return false;
+    }
+    return true;
+}
+bool swap_write(uint64_t off, const void* src, uint32_t n) {
+    IO_STATUS_BLOCK io;
+    return s_swap && NT_SUCCESS(NtWriteFile(s_swap, 0, nullptr, nullptr, &io, src, n, &off)) && io.information == n;
+}
+bool swap_read(uint64_t off, void* dst, uint32_t n) {
+    IO_STATUS_BLOCK io;
+    return s_swap && NT_SUCCESS(NtReadFile(s_swap, 0, nullptr, nullptr, &io, dst, n, &off)) && io.information == n;
+}
 
 uint64_t host_free_bytes() {
     MM_QUERY_STATISTICS_RESULT st;
@@ -308,26 +514,104 @@ int audio_queued_frames() {
     return g_audio_up ? (int)(g_ring_w.load(std::memory_order_acquire) - g_ring_r.load(std::memory_order_acquire))
                       : 0;
 }
+
+// ---- controllers ----
+// The first connected controller is the GamePad. Face buttons keep their labels (BotW-Native's Xbox layout: A is
+// A), triggers are ZL/ZR, bumpers L/R, Start/Back are +/-, the stick clicks are the stick buttons.
+namespace {
+int s_pad_user = -1;
+float stick(int16_t v) {
+    const float f = v < 0 ? v / 32768.0f : v / 32767.0f;
+    const float dz = 0.24f;  // XInput's left-stick dead zone, 7849/32767
+    if (f > -dz && f < dz) return 0.0f;
+    return f > 0 ? (f - dz) / (1 - dz) : (f + dz) / (1 - dz);
+}
+}  // namespace
+
+bool pad_read(uint32_t* buttons, float* lx, float* ly, float* rx, float* ry) {
+    INPUT_STATE st;
+    bool got = s_pad_user >= 0 && XamInputGetState((uint32_t)s_pad_user, 0, &st) == 0;
+    for (int u = 0; !got && u < 4; u++)
+        if (XamInputGetState((uint32_t)u, 0, &st) == 0) {
+            s_pad_user = u;
+            got = true;
+        }
+    if (!got) {
+        s_pad_user = -1;
+        return false;
+    }
+    const INPUT_GAMEPAD& g = st.gamepad;
+    uint32_t b = 0;
+    const struct { uint16_t x; uint32_t v; } map[] = {
+        {INPUT_GAMEPAD_A, input::BTN_A}, {INPUT_GAMEPAD_B, input::BTN_B}, {INPUT_GAMEPAD_X, input::BTN_X},
+        {INPUT_GAMEPAD_Y, input::BTN_Y}, {INPUT_GAMEPAD_LEFT_SHOULDER, input::BTN_L},
+        {INPUT_GAMEPAD_RIGHT_SHOULDER, input::BTN_R}, {INPUT_GAMEPAD_START, input::BTN_PLUS},
+        {INPUT_GAMEPAD_BACK, input::BTN_MINUS}, {INPUT_GAMEPAD_LEFT_THUMB, input::BTN_STICK_L},
+        {INPUT_GAMEPAD_RIGHT_THUMB, input::BTN_STICK_R}, {INPUT_GAMEPAD_DPAD_UP, input::BTN_UP},
+        {INPUT_GAMEPAD_DPAD_DOWN, input::BTN_DOWN}, {INPUT_GAMEPAD_DPAD_LEFT, input::BTN_LEFT},
+        {INPUT_GAMEPAD_DPAD_RIGHT, input::BTN_RIGHT},
+    };
+    for (const auto& m : map)
+        if (g.buttons & m.x) b |= m.v;
+    if (g.left_trigger > 30) b |= input::BTN_ZL;  // XInput's trigger threshold
+    if (g.right_trigger > 30) b |= input::BTN_ZR;
+    *buttons = b;
+    *lx = stick(g.thumb_lx);
+    *ly = stick(g.thumb_ly);
+    *rx = stick(g.thumb_rx);
+    *ry = stick(g.thumb_ry);
+    return true;
+}
+
+void pad_rumble(bool on) {
+    static bool s_on = false;
+    if (on == s_on || s_pad_user < 0) return;
+    s_on = on;
+    INPUT_VIBRATION v = {(uint16_t)(on ? 0x6000 : 0), (uint16_t)(on ? 0x6000 : 0)};
+    XamInputSetState((uint32_t)s_pad_user, 0, &v);
+}
 }  // namespace plat
 
 // ---- the status screen ----------------------------------------------------------------------------------------------
-// Until the game draws (the renderer is still to come), the title shows its log's last lines at 720p, about 20 frames
-// a second: the console needs frames presented for the Guide to open, and the screen says how far boot got without the
-// USB stick. The same thread pumps the log's ring to the drive (xsdk patch 0008).
+// Until the game draws, the title shows its log's last lines at 720p, about 20 frames a second: the console needs frames
+// presented for the Guide to open, and the screen says how far boot got without the USB stick. The renderer takes the
+// GPU and the display over at its first frame (plat::display_release). The same thread pumps the log's ring to the
+// drive (xsdk patch 0008) all along.
 namespace {
 constexpr int kTailLines = 30, kTailChars = 124;
 char s_tail[kTailLines][kTailChars];
 volatile uint32_t s_tail_next;
+// 0 the status screen shows, 1 the renderer asks for the display, 2 given up, 3 asked back
+volatile uint32_t s_display_state;
 
-uint32_t status_thread(void*) {
-    xsdk_log_write("[status] log %s", xsdk_log_path() ? xsdk_log_path() : "(none)");
+NTSTATUS status_open(uint32_t& w, uint32_t& h) {
     NTSTATUS st = xsdk_gpu_open();
-    uint32_t w = 0, h = 0;
     if (NT_SUCCESS(st)) st = xsdk_present_open(XSDK_DISPLAY_720P, 2, 1, &w, &h);
     if (NT_SUCCESS(st)) st = xsdk_text_open();
     if (!NT_SUCCESS(st)) xsdk_log_write("[status] no status screen: 0x%08X", (unsigned)st);
+    return st;
+}
+
+uint32_t status_thread(void*) {
+    xsdk_log_write("[status] log %s", xsdk_log_path() ? xsdk_log_path() : "(none)");
+    uint32_t w = 0, h = 0;
+    NTSTATUS st = status_open(w, h);
     for (uint32_t frame = 0;; frame++) {
         xsdk_log_pump();
+        const uint32_t ask = __atomic_load_n(&s_display_state, __ATOMIC_ACQUIRE);
+        if (ask == 1) {
+            if (NT_SUCCESS(st)) {
+                xsdk_text_close();
+                xsdk_present_close();
+                (void)xsdk_gpu_close();
+            }
+            st = (NTSTATUS)0xC0000001;  // STATUS_UNSUCCESSFUL
+            xsdk_log_write("[status] the renderer has the display");
+            __atomic_store_n(&s_display_state, 2, __ATOMIC_RELEASE);
+        } else if (ask == 3) {
+            st = status_open(w, h);
+            __atomic_store_n(&s_display_state, 0, __ATOMIC_RELEASE);
+        }
         if (!NT_SUCCESS(st)) {
             (void)xsdk_thread_sleep(50);
             continue;
@@ -336,7 +620,7 @@ uint32_t status_thread(void*) {
         if (!NT_SUCCESS(xsdk_present_begin(&address, 5000))) continue;
         xsdk_gpu_set_target(w, h);
         xsdk_text_draw(40, 24, 2, 0xFFE8D9A8, "botw360");
-        xsdk_text_draw(200, 34, 1, 0xFF9AA4B0, "boot probe - the renderer is still to come; the log is beside default.xex");
+        xsdk_text_draw(200, 34, 1, 0xFF9AA4B0, "loading - the log is beside default.xex");
         const uint32_t next = s_tail_next;
         int y = 80;
         for (int i = 0; i < kTailLines - 2; i++) {
@@ -358,6 +642,12 @@ uint32_t status_thread(void*) {
 }  // namespace
 
 namespace plat {
+void display_release() {
+    __atomic_store_n(&s_display_state, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < 400 && __atomic_load_n(&s_display_state, __ATOMIC_ACQUIRE) != 2; i++) (void)xsdk_thread_sleep(5);
+}
+void display_reclaim() { __atomic_store_n(&s_display_state, 3, __ATOMIC_RELEASE); }
+
 void log_line(const char* line) {
     xsdk_log_write("%s", line);
     const uint32_t k = __atomic_fetch_add(&s_tail_next, 1, __ATOMIC_RELAXED);

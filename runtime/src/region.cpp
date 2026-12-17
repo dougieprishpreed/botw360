@@ -1,6 +1,8 @@
 // Region detection from the dump's meta.xml and the U-King.rpx version check.
 #include "region.h"
 
+#include "coreinit/packfs.h"
+
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -210,7 +212,10 @@ void init(const std::string& game_root, const std::string& language_override) {
         std::error_code ec;
         auto file = botw::path_from_utf8(game_root) / "content" / "Pack" /
                     (std::string("Bootup_") + prefix + lang_code(id) + ".pack");
-        if (std::filesystem::is_regular_file(file, ec)) available.push_back(id);
+        const std::string at = botw::path_to_utf8(file);
+        if (packfs::covers(at) ? packfs::stat(at).found && !packfs::stat(at).dir
+                               : std::filesystem::is_regular_file(file, ec))
+            available.push_back(id);
     }
     if (available.empty()) available = langs;
     info.language = available[0];

@@ -10,6 +10,7 @@
 #include "../os.h"
 #include "../thread.h"
 #include "GX2_Command.h"
+#include "../pager.h"
 
 thread_local bool g_skip_vsync_wait = false;  // see game/hooks.h
 
@@ -127,6 +128,7 @@ std::condition_variable g_ev_cv;
 std::deque<uint32> g_ev_queue;
 
 void event_thread() {
+    pager::thread_attach();
     threads::GuestThread* t = threads::adopt_host_thread("GX2 callbacks", 0x10000, 1);
     for (;;) {
         uint32 type;

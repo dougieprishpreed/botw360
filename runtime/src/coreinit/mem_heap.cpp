@@ -7,6 +7,8 @@
 #include "hle.h"
 #include "loader.h"
 #include "os.h"
+#include "switches.h"
+#include "thread.h"
 
 namespace {
 constexpr uint32_t kExpMagic = 0x45585048, kFrmMagic = 0x46524D48;  // 'EXPH', 'FRMH'
@@ -194,6 +196,11 @@ uint32_t heap_alloc(uint32_t h, uint32_t size, int32_t align) {
         memset(mem::host(p), 0, size);
     }
     if (!p) LOG("MEM: heap %08x out of memory (size %x align %d)", h, size, align);
+    // BOTW360_LOG_HEAP=1: allocations of 1 MB or more (the game's own heaps are carved out of these)
+    static const bool log_big = switches::on("BOTW360_LOG_HEAP");
+    if (log_big && size >= (1u << 20))
+        LOG("MEM alloc %u KB from heap %08x -> %08x%s (lr %08x)", size >> 10, h, p, (hp->flags & 1) ? " cleared" : "",
+            threads::current() ? threads::current()->ctx.lr : 0);
     return p;
 }
 
@@ -241,7 +248,12 @@ uint32_t default_heap_alloc(uint32_t size, int32_t align) { return heap_alloc(g_
 void default_heap_free(uint32_t ptr) { heap_free(g_default_heap, ptr); }
 
 uint32_t mem2_bound_start() {
+    if (mem::layout_b()) return mem::heap_base();
     return (loader::main_module().data_end + 0xFFFF) & ~0xFFFFu;
+}
+
+uint32_t mem2_bound_end() {
+    return mem::layout_b() ? mem::heap_base() + mem::heap_size() : mem::kMem2 + mem::mem2_size();
 }
 
 void init_heaps() {
@@ -251,9 +263,9 @@ void init_heaps() {
     g_base_heap[0] = create_frm(mem::kMem1, mem::kMem1Size, 0);
     g_base_heap[8] = create_frm(mem::kFgBucket, 0x2800000, 0);
     uint32_t m2 = mem2_bound_start();
-    g_default_heap = g_base_heap[1] = create_exp(m2, mem::kMem2 + mem::mem2_size() - m2, 0);
+    g_default_heap = g_base_heap[1] = create_exp(m2, mem2_bound_end() - m2, 0);
     LOG("heaps: MEM1 frm %08x, FG frm %08x, MEM2 exp %08x (%08x-%08x)", g_base_heap[0], g_base_heap[8], g_base_heap[1],
-        m2, mem::kMem2 + mem::mem2_size());
+        m2, mem2_bound_end());
 }
 }  // namespace os
 
@@ -339,7 +351,7 @@ HLE_EXPORT(coreinit, OSGetMemBound) {
         z = mem::kMem1Size;
     } else if (type == 2) {
         s = os::mem2_bound_start();
-        z = mem::kMem2 + mem::mem2_size() - s;
+        z = os::mem2_bound_end() - s;
     }
     if (so) mem::w32(so, s);
     if (zo) mem::w32(zo, z);

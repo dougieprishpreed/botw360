@@ -11,6 +11,53 @@
 #include "GX2.h"
 #include "GX2_Misc.h"
 #include "GX2_Shader.h"
+#include "../log.h"
+#include "../os.h"
+#include "../switches.h"
+
+#include <stdio.h>
+#include <sys/stat.h>
+#if defined(_WIN32)
+#include <direct.h>
+#endif
+#include <mutex>
+#include <string>
+#include <unordered_set>
+
+// BOTW360_DUMP_SHADERS=1 (test runs): each distinct shader the game binds goes to <user>/shaders/<kind>_<hash>.bin,
+// its GX2 header (big-endian, as the game holds it) followed by its program, for the renderer's shader census.
+namespace {
+void capture_shader(char kind, const void* header, size_t header_bytes, MPTR program, uint32 program_bytes) {
+	static const bool on = switches::on("BOTW360_DUMP_SHADERS");
+	if (!on || !program || !program_bytes || program_bytes > (4u << 20)) return;
+	static std::mutex mu;
+	static std::unordered_set<uint64_t> seen;
+	const uint8* prog = memory_getPointerFromVirtualOffset(program);
+	uint64_t h = 0xcbf29ce484222325ull;
+	for (uint32 i = 0; i < program_bytes; i++) h = (h ^ prog[i]) * 0x100000001b3ull;
+	h ^= (uint64_t)kind << 56;
+	std::lock_guard<std::mutex> l(mu);
+	if (!seen.insert(h).second) return;
+	if (seen.size() == 1) {
+		std::string dir = g_user_root + "/shaders";
+#if defined(_WIN32)
+		_mkdir(dir.c_str());
+#else
+		mkdir(dir.c_str(), 0755);
+#endif
+	}
+	char name[64];
+	snprintf(name, sizeof name, "/shaders/%c_%016llx.bin", kind, (unsigned long long)h);
+	FILE* f = fopen((g_user_root + name).c_str(), "wb");
+	if (!f) return;
+	const uint32 sizes[2] = {_swapEndianU32((uint32)header_bytes), _swapEndianU32(program_bytes)};
+	fwrite(sizes, 4, 2, f);
+	fwrite(header, 1, header_bytes, f);
+	fwrite(prog, 1, program_bytes, f);
+	fclose(f);
+	if ((seen.size() & 63) == 0) LOG("shaders: %u captured", (unsigned)seen.size());
+}
+}  // namespace
 
 namespace GX2
 {
@@ -355,6 +402,7 @@ namespace GX2
 
 		cemu_assert_debug(shaderProgramAddr != 0);
 		cemu_assert_debug(shaderProgramSize != 0);
+		capture_shader('v', vertexShader, sizeof(GX2VertexShader), shaderProgramAddr, shaderProgramSize);
 
 		if (vertexShader->shaderMode == GX2_SHADER_MODE::GEOMETRY_SHADER)
 		{
@@ -601,6 +649,7 @@ namespace GX2
 			shaderProgramAddr = pixelShader->rBuffer.GetVirtualAddr();
 			shaderProgramSize = pixelShader->rBuffer.GetSize();
 		}
+		capture_shader('p', pixelShader, sizeof(GX2PixelShader_t), shaderProgramAddr, shaderProgramSize);
 
 		gx2WriteGather_submit(
 			/* pixel shader program */
@@ -671,6 +720,7 @@ namespace GX2
 			shaderProgramAddr = geometryShader->rBuffer.GetVirtualAddr();
 			shaderProgramSize = geometryShader->rBuffer.GetSize();
 		}
+		capture_shader('g', geometryShader, sizeof(GX2GeometryShader_t), shaderProgramAddr, shaderProgramSize);
 
 		gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_SET_CONTEXT_REG, 6));
 		gx2WriteGather_submitU32AsBE(mmSQ_PGM_START_GS-0xA000);

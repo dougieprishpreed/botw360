@@ -17,6 +17,7 @@
 #include "../thread.h"
 #include "input.h"
 #include "title_diag.h"
+#include "../pager.h"
 
 namespace {
 // Face, shoulder, d-pad, stick-click and system buttons. Stick-emulation bits are
@@ -135,6 +136,7 @@ void set_button_repeat(float delay_sec, float pulse_sec) {
 }
 
 void sampling_main() {
+    pager::thread_attach();
     g_sampling_tid = pthread_self();
     g_sampling_ready.store(true, std::memory_order_release);
     threads::GuestThread* t = threads::adopt_host_thread("VPAD", 0x10000, 1);

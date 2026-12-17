@@ -5,6 +5,7 @@
 // The last section holds the exports the game imports that Cemu does not implement at all. Cemu maps such imports to
 // its "unsupported import" stub (PPCInterpreter_handleUnsupportedHLECall: log once, r3 = 0, return), so they are
 // ported as exactly that: no packets, no state changes, 0 returned where the API has a return value.
+#include "../gpu_pages.h"
 #include "../compat/cemu_export.h"
 #include "../latte/isa/LatteReg.h"
 #include "GX2.h"
@@ -22,6 +23,7 @@ namespace GX2
 
 	void GX2Invalidate(GX2InvalidationFlag invalidationFlags, MPTR invalidationAddr, uint32 invalidationSize)
 	{
+		gpu_pages::note((uint32)invalidationFlags, invalidationAddr, invalidationSize);
 		Latte::E_COHER_CNTL coherCntl{};
 
 	    if (HAS_FLAG(invalidationFlags, GX2InvalidationFlag::GPU_ATTRIB) || HAS_FLAG(invalidationFlags, GX2InvalidationFlag::GPU_TEXTURE))

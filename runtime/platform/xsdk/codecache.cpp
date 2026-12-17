@@ -9,6 +9,7 @@
 // Version 1 never evicts: a full pool stops the title with a report (the sizes come from test-host coverage).
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -50,14 +51,17 @@ struct Slot {
     uint32_t addr;
     GuestFn fn;
 };
-Slot g_loaded[1u << kBits];
+// From the heap when the pack opens, not .bss: the image's end is what the console refuses (xsdk-xex-image-limit).
+Slot* g_loaded = nullptr;
 
 uint32_t hash(uint32_t a) { return ((a >> 2) * 0x9E3779B1u) >> (32 - kBits); }
 
 GuestFn find_loaded(uint32_t a) {
+    const Slot* const t = __atomic_load_n(&g_loaded, __ATOMIC_ACQUIRE);
+    if (!t) return nullptr;
     for (uint32_t i = hash(a);; i = (i + 1) & kMask) {
-        const uint32_t k = __atomic_load_n(&g_loaded[i].addr, __ATOMIC_ACQUIRE);
-        if (k == a) return g_loaded[i].fn;
+        const uint32_t k = __atomic_load_n(&t[i].addr, __ATOMIC_ACQUIRE);
+        if (k == a) return t[i].fn;
         if (!k) return nullptr;
     }
 }
@@ -124,6 +128,12 @@ bool open_pack() {
     g_mods.resize(nmods);
     memcpy(g_mods.data(), t.data() + 12u * nfuncs, 16u * nmods);
     g_base.assign(nmods, nullptr);
+    Slot* const table = (Slot*)calloc(1u << kBits, sizeof(Slot));
+    if (!table) {
+        LOG("[code] no memory for the loaded-function table");
+        return false;
+    }
+    __atomic_store_n(&g_loaded, table, __ATOMIC_RELEASE);
     void* pool = nullptr;
     xsdk_jit_pool(&pool, &g_pool_bytes);
     g_pool = (uint8_t*)pool;

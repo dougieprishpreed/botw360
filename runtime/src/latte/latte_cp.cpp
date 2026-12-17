@@ -25,6 +25,9 @@
 #include "../log.h"
 #include "../mem.h"
 #include "../platform.h"
+#include "../pager.h"
+#include "render/census.h"
+#include "render/renderer.h"
 
 extern "C" uint64_t rt_timebase(void);
 
@@ -80,6 +83,7 @@ void retire(uint64_t ts) {
 // The vertical blank (LatteTiming_signalVsync, including Cemu's BotW flip workaround: the flip count
 // advances on every interval unless GX2SwapScanBuffers is more than four flips behind).
 void vsync_thread() {
+    pager::thread_attach();
     using clock = std::chrono::steady_clock;
     const auto period = std::chrono::nanoseconds(16683350);  // 59.94 Hz
     auto next = clock::now() + period;
@@ -249,6 +253,7 @@ void packet3(uint32_t it, uint32_t p, uint32_t n, int depth) {
             if (n >= 1) finish_query(rd(p));
             break;
         case IT_HLE_TRIGGER_SCANBUFFER_SWAP: {
+            render::on_swap();
             uint64_t f = ++g_frames;
             if (f % 300 == 0) log_write("gpu: frame %llu", (unsigned long long)f);
             break;
@@ -259,12 +264,34 @@ void packet3(uint32_t it, uint32_t p, uint32_t n, int depth) {
             g_flip_cv.wait_for(l, std::chrono::milliseconds(200), [&] { return g_flip_counter != c; });
             break;
         }
+        case IT_INDEX_TYPE:  // LatteCP_itIndexType
+            if (n >= 1) g_regs[0xA29F] = rd(p);
+            break;
+        case IT_NUM_INSTANCES:  // LatteCP_itNumInstances
+            if (n >= 1) g_regs[0xA2A2] = rd(p) ? rd(p) : 1;
+            break;
         case IT_DRAW_INDEX_2:
         case IT_DRAW_INDEX_AUTO:
         case IT_DRAW_INDEX_IMMD:
+            render::census_draw(g_regs, it);
+            if (render::renderer_on()) render::on_draw(g_regs, it, p, n);
+            else g_skipped_draws++;
+            break;
+        case IT_SURFACE_SYNC:
+            if (n >= 3 && render::renderer_on()) render::on_surface_sync(p, n);
+            break;
         case IT_HLE_CLEAR_COLOR_DEPTH_STENCIL:
+            render::census_event("clear");
+            if (render::renderer_on()) render::on_clear(p, n);
+            break;
         case IT_HLE_COPY_SURFACE_NEW:
-        case IT_HLE_COPY_COLORBUFFER_TO_SCANBUFFER: g_skipped_draws++; break;
+            render::census_event("copy_surface");
+            if (render::renderer_on()) render::on_copy_surface(p, n);
+            break;
+        case IT_HLE_COPY_COLORBUFFER_TO_SCANBUFFER:
+            render::census_event("to_scanbuffer");
+            if (render::renderer_on()) render::on_scanout(p, n);
+            break;
         default: break;  // state loads, predication, streamout, HLE bookkeeping
     }
 }
@@ -298,6 +325,7 @@ void run(uint32_t addr, uint32_t ndw, int depth) {
 }
 
 void gpu_thread() {
+    pager::thread_attach();
     plat::set_hardware_thread(5);
     for (;;) {
         Submission s;

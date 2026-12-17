@@ -1,0 +1,32 @@
+; The console's present pass, pixel stage: the TV image, sampled at set 0 binding 0.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %in_uv %out_col
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %in_uv Location 0
+               OpDecorate %out_col Location 0
+               OpDecorate %tex DescriptorSet 0
+               OpDecorate %tex Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+         %v4 = OpTypeVector %float 4
+         %v2 = OpTypeVector %float 2
+       %p_in = OpTypePointer Input %v4
+      %p_out = OpTypePointer Output %v4
+        %img = OpTypeImage %float 2D 0 0 0 1 Unknown
+         %si = OpTypeSampledImage %img
+       %p_si = OpTypePointer UniformConstant %si
+     %float0 = OpConstant %float 0
+      %in_uv = OpVariable %p_in Input
+    %out_col = OpVariable %p_out Output
+        %tex = OpVariable %p_si UniformConstant
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+        %uv4 = OpLoad %v4 %in_uv
+         %uv = OpVectorShuffle %v2 %uv4 %uv4 0 1
+          %s = OpLoad %si %tex
+          %c = OpImageSampleExplicitLod %v4 %s %uv Lod %float0
+               OpStore %out_col %c
+               OpReturn
+               OpFunctionEnd

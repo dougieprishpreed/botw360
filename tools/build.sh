@@ -43,13 +43,15 @@ snapshot --exclude /game --exclude /work --exclude /deps --exclude /out --exclud
   "$SRC_WIN/" "$WORK/src/"
 if [ "$RUNTIME_ONLY" = OFF ]; then
   [ -f "$SRC_WIN/work/$GEN/table.cpp" ] || { echo "run tools/recompile.py first (work/$GEN)"; exit 1; }
-  snapshot "$SRC_WIN/work/$GEN/" "$WORK/$GEN/"
+  # by content, keeping the copy's times: a regeneration that switches modes and back rewrites every unit with the
+  # same text, and new times would rebuild them all
+  snapshot --checksum --no-times "$SRC_WIN/work/$GEN/" "$WORK/$GEN/"
 fi
 
 # third-party sources the build compiles (not stored in the repo)
 mkdir -p "$WORK/deps"
 [ -f "$WORK/deps/zlib/inflate.c" ] || git clone -q --depth 1 -b v1.3.1 https://github.com/madler/zlib "$WORK/deps/zlib"
-DEPS="-DBOTW360_ZLIB_DIR=$WORK/deps/zlib"
+DEPS="-DBOTW360_ZLIB_DIR=$WORK/deps/zlib -DBOTW360_V4X_DIR=$WORK/deps/vulkan4xenon"
 
 case "$TARGET" in
   host)

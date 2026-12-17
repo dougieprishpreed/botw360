@@ -16,13 +16,17 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../gpu_pages.h"
+#include "../pager.h"
 #include "coreinit/mods.h"
+#include "coreinit/packfs.h"
 #include "diag.h"
 #include "hle.h"
 #include "os.h"
 #include "utf8_path.h"
 
 #include "botw_target.h"
+#include "switches.h"
 #if TARGET_OS_IOS  // iOS port: case-insensitive lookup in the game folder (ios/src/fs_case_ios.cpp)
 std::string botw_ios_fix_case(const std::string& host);
 #endif
@@ -36,6 +40,8 @@ constexpr uint32_t FLAG_DIR = 0x80000000u, FLAG_FILE = 0x01000000u;
 
 struct Handle {
     FILE* f = nullptr;
+    int32_t pack = -1;  // a packed file (packfs.h) instead of f, read from pos
+    uint64_t pos = 0;
     std::vector<mods::DirItem> items;
     std::vector<std::string> host_entries;
     size_t item_at = 0;
@@ -65,6 +71,14 @@ struct HostInfo {
 };
 HostInfo host_info(const std::string& hp) {
     HostInfo info;
+    if (packfs::covers(hp)) {
+        const packfs::Info s = packfs::stat(hp);
+        info.ok = s.found;
+        info.dir = s.dir;
+        info.size = s.size;
+        if (!s.found) info.err = ENOENT;
+        return info;
+    }
 #if defined(_WIN32)
     struct _stat64 st;
     std::filesystem::path native = botw::path_from_utf8(hp);
@@ -229,7 +243,7 @@ void mkdirs(const std::string& p) {
 
 uint32_t add_handle(Handle h) {
     for (size_t i = 1; i < g_handles.size(); i++)
-        if (!g_handles[i].f && !g_handles[i].listed && !g_handles[i].host_listed) {
+        if (!g_handles[i].f && g_handles[i].pack < 0 && !g_handles[i].listed && !g_handles[i].host_listed) {
             g_handles[i] = h;
             return (uint32_t)i;
         }
@@ -243,7 +257,12 @@ Handle* get(uint32_t h) { return h && h < g_handles.size() ? &g_handles[h] : nul
 // still sees the user-mode store.
 size_t read_guest(FILE* f, uint32_t dst, size_t want) {
     if (!want) return 0;
-    if (mem::commit(dst, want, true)) return fread(mem::host(dst), 1, want, f);
+    pager::kernel_access(dst, want);
+    if (mem::commit(dst, want, true)) {
+        const size_t n = fread(mem::host(dst), 1, want, f);
+        gpu_pages::mark_file(dst, (uint32_t)n);
+        return n;
+    }
     size_t got = 0;
     std::vector<uint8_t> tmp(std::min(want, (size_t)1 << 20));
     while (got < want) {
@@ -256,8 +275,30 @@ size_t read_guest(FILE* f, uint32_t dst, size_t want) {
     return got;
 }
 
+// the same from a packed file, at pos: one read of the pack
+size_t read_guest_pack(int32_t file, uint64_t pos, uint32_t dst, size_t want) {
+    if (!want) return 0;
+    pager::kernel_access(dst, want);
+    if (mem::commit(dst, want, true)) {
+        const size_t n = packfs::read(file, pos, mem::host(dst), want);
+        gpu_pages::mark_file(dst, (uint32_t)n);
+        return n;
+    }
+    size_t got = 0;
+    std::vector<uint8_t> tmp(std::min(want, (size_t)1 << 20));
+    while (got < want) {
+        const size_t chunk = std::min(tmp.size(), want - got);
+        const size_t n = packfs::read(file, pos + got, tmp.data(), chunk);
+        if (n) memcpy(mem::host(dst + (uint32_t)got), tmp.data(), n);
+        got += n;
+        if (n < chunk) break;
+    }
+    return got;
+}
+
 size_t write_guest(FILE* f, uint32_t src, size_t want) {
     if (!want) return 0;
+    pager::kernel_access(src, want);
     if (mem::commit(src, want, false)) return fwrite(mem::host(src), 1, want, f);
     size_t put = 0;
     std::vector<uint8_t> tmp(std::min(want, (size_t)1 << 20));
@@ -289,6 +330,12 @@ int32_t fail(PPCContext* c, int32_t err, uint32_t mask, const char* what, const 
     diag_fs(path.c_str(), "FS %s %s -> %d errno %d%s", what, path.c_str(), err, errno, handled ? " (handled)" : "");
     if (!handled) LOG("FS %s %s failed (%d) with errHandling %x", what, path.c_str(), err, mask);
     return err;
+}
+
+// BOTW360_LOG_FS=1: every open, with its size or the miss (how far loading got)
+bool log_fs() {
+    static const bool on = switches::on("BOTW360_LOG_FS");
+    return on;
 }
 
 int32_t open_file(PPCContext* c, const std::string& raw, const char* mode, uint32_t handle_out, uint32_t mask) {
@@ -332,6 +379,7 @@ int32_t open_file(PPCContext* c, const std::string& raw, const char* mode, uint3
         }
         if (info.ok && info.dir) return fail(c, FS_NOT_FILE, mask, "open", gpath);
         if (!info.ok && reading) {
+            if (log_fs()) LOG("FS open miss %s", gpath.c_str());
             diag_fs(gpath.c_str(), "FS open miss %s host %s errno %d", gpath.c_str(), hp.c_str(), info.err);
             return fail(c, FS_NOT_FOUND, mask, "open", gpath);
         }
@@ -339,6 +387,20 @@ int32_t open_file(PPCContext* c, const std::string& raw, const char* mode, uint3
             size_t s = hp.find_last_of("/\\");
             if (s != std::string::npos) mkdirs(hp.substr(0, s));
         }
+    }
+    if (packfs::covers(hp)) {  // the data packs: read only (read_only_volume refused the rest)
+        const int32_t pf = packfs::open(hp);
+        if (pf < 0) return fail(c, FS_NOT_FOUND, mask, "open", gpath);
+        Handle opened;
+        opened.pack = pf;
+        opened.host = hp;
+        std::lock_guard<std::mutex> l(g_fs_lock);
+        const uint32_t h = add_handle(std::move(opened));
+        mem::w32(handle_out, h);
+        if (log_fs()) LOG("FS open %s (%llu bytes, packed)", gpath.c_str(), (unsigned long long)info.size);
+        diag_fs(gpath.c_str(), "FS open %s (%s) packed %s size %llu -> %u", gpath.c_str(), mode ? mode : "", hp.c_str(),
+                (unsigned long long)info.size, h);
+        return FS_OK;
     }
     std::string hm;
     for (char ch : m)
@@ -353,6 +415,7 @@ int32_t open_file(PPCContext* c, const std::string& raw, const char* mode, uint3
     std::lock_guard<std::mutex> l(g_fs_lock);
     uint32_t h = add_handle(std::move(opened));
     mem::w32(handle_out, h);
+    if (log_fs()) LOG("FS open %s (%llu bytes)", gpath.c_str(), (unsigned long long)info.size);
     diag_fs(gpath.c_str(), "FS open %s (%s) host %s size %llu%s -> %u", gpath.c_str(), mode ? mode : "", hp.c_str(),
             (unsigned long long)info.size, overlay ? " overlay" : "", h);
     TRACE("FS open %s (%s) -> %u", gpath.c_str(), m.c_str(), h);
@@ -379,6 +442,18 @@ int32_t open_dir(PPCContext* c, const std::string& raw, uint32_t out, uint32_t m
         return FS_OK;
     }
     std::string hp = host_path(gpath);
+    if (packfs::covers(hp)) {
+        std::vector<packfs::Entry> es;
+        if (!packfs::list(hp, es)) return fail(c, FS_NOT_FOUND, mask, "opendir", gpath);
+        diag_fs(gpath.c_str(), "FS opendir %s packed (%zu entries)", gpath.c_str(), es.size());
+        Handle opened;
+        opened.host_listed = true;
+        opened.host = hp;
+        for (auto& e : es) opened.host_entries.push_back(std::move(e.name));
+        std::lock_guard<std::mutex> l(g_fs_lock);
+        mem::w32(out, add_handle(std::move(opened)));
+        return FS_OK;
+    }
     std::error_code ec;
     std::filesystem::directory_iterator it(botw::path_from_utf8(hp), ec), end;
     if (ec) {
@@ -456,8 +531,8 @@ HLE_EXPORT(coreinit, FSOpenFile) { RET(open_file(c, mem::str(ARG(2)), mem::str(A
 HLE_EXPORT(coreinit, FSCloseFile) {
     std::lock_guard<std::mutex> l(g_fs_lock);
     Handle* h = get(ARG(2));
-    if (h && h->f) {
-        fclose(h->f);
+    if (h && (h->f || h->pack >= 0)) {
+        if (h->f) fclose(h->f);
         *h = Handle{};
     }
     RET(0);
@@ -466,22 +541,34 @@ HLE_EXPORT(coreinit, FSCloseFile) {
 HLE_EXPORT(coreinit, FSReadFile) {
     uint32_t dst = ARG(2), size = ARG(3), count = ARG(4);
     FILE* f = nullptr;
+    int32_t pack = -1;
+    uint64_t pos = 0;
     std::string host;
     {
         std::lock_guard<std::mutex> l(g_fs_lock);
         Handle* h = get(ARG(5));
         if (h) {
             f = h->f;
-            if (diag_on() || !f) host = h->host;
+            pack = h->pack;
+            pos = h->pos;
+            if (diag_on() || (!f && pack < 0)) host = h->host;
         }
     }
-    if (!f) {
+    if (!f && pack < 0) {
         diag_fs(host.c_str(), "FS read bad handle %u", ARG(5));
         RET(FS_FATAL);
         return;
     }
     size_t want = (size_t)size * count;
-    size_t n = read_guest(f, dst, want);
+    size_t n;
+    if (pack >= 0) {
+        n = read_guest_pack(pack, pos, dst, want);
+        std::lock_guard<std::mutex> l(g_fs_lock);
+        Handle* h = get(ARG(5));
+        if (h && h->pack == pack) h->pos = pos + n;
+    } else {
+        n = read_guest(f, dst, want);
+    }
     if (diag_on()) {
         bool text = host.find("Region") != std::string::npos || host.find(".txt") != std::string::npos;
         if (text || n != want || want <= 4096) {
@@ -515,6 +602,7 @@ HLE_EXPORT(coreinit, FSWriteFile) {
 HLE_EXPORT(coreinit, FSSetPosFile) {
     std::lock_guard<std::mutex> l(g_fs_lock);
     Handle* h = get(ARG(2));
+    if (h && h->pack >= 0) h->pos = ARG(3);
     if (h && h->f) {
 #if defined(_WIN32)
         // Cafe's position is a uint32. A 32-bit off_t would treat values >= 2 GB as negative.
@@ -534,6 +622,11 @@ HLE_EXPORT(coreinit, FSFlushFile) {
 HLE_EXPORT(coreinit, FSGetStatFile) {
     std::lock_guard<std::mutex> l(g_fs_lock);
     Handle* h = get(ARG(2));
+    if (h && h->pack >= 0) {
+        fill_stat(ARG(3), false, packfs::size(h->pack));
+        RET(0);
+        return;
+    }
     if (!h || !h->f) {
         RET(FS_FATAL);
         return;

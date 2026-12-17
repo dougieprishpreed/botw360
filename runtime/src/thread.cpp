@@ -1,5 +1,7 @@
 #include "thread.h"
 
+#include <errno.h>
+
 #include "botw_target.h"
 #if !defined(_WIN32) && !defined(__XSDK__)
 #include <dlfcn.h>
@@ -23,6 +25,7 @@
 #include "diag.h"
 #include "hle.h"
 #include "loader.h"
+#include "pager.h"
 
 #if TARGET_OS_IOS  // iOS port: stack size vs. the VA limit without extended VA (ios/src/vm_ios.cpp)
 size_t botw_ios_stack_size(size_t want);
@@ -169,6 +172,7 @@ void apply_host_priority(GuestThread* t) {
 }
 
 void run_thread(GuestThread* t) {
+    pager::thread_attach();  // the pager stops this thread to copy guest memory out (pager.h)
     t_current = t;
     t->host_tid = pthread_self();
 #if defined(_WIN32)
@@ -1085,7 +1089,7 @@ HLE_EXPORT(coreinit, OSSleepTicks) {
     host_sleep_ns(ns);
 #else
     struct timespec ts = {(time_t)(ns / 1000000000), (long)(ns % 1000000000)};
-    nanosleep(&ts, nullptr);
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}  // the pager's world stop interrupts sleeps
 #endif
 }
 

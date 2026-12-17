@@ -5,8 +5,11 @@
 #include <stdint.h>
 
 namespace plat {
-// MEM2's size in bytes (mem.h): the host's BOTW360_MEM2_MB or 1 GB; the console's budget.
+// MEM2's size in bytes from 0x10000000 (mem.h): layout A, the host's BOTW360_MEM2_MB or 1 GB; layout B, kMem2LoSize.
 uint32_t mem2_size();
+// Layout B (mem.h): where MEM2's default heap is, size 0 in layout A. The console always uses B (its 64 KB-page space
+// from 0x40000000, as much as it could reserve); the test host when BOTW360_LAYOUT=B (BOTW360_HEAP_MB, default 768).
+void heap_region(uint32_t* base, uint32_t* size);
 // Guest memory: reserve/map the guest ranges (mem.h). Called from mem::init.
 void mem_init();
 // Make guest [addr, addr+bytes) safe for a kernel or C library call (the console's kernel can't take a
@@ -25,6 +28,26 @@ void log_flush();
 // writable folder for saves and logs.
 const char* default_game_root();
 const char* default_user_root();
+// ---- guest memory paging (pager.cpp): 64 KB chunks of guest memory ----------------------------------------------
+// The address must be 64 KB aligned and in a range mem.h maps. Each is one system call: never from a signal handler on
+// the host other than the pager's own fault path, never with a lock the stopped threads could hold.
+bool chunk_commit(uint32_t a);              // readable and writable, zero-filled (it was decommitted or never committed)
+bool chunk_decommit(uint32_t a);            // its memory goes back to the system; the next access faults
+bool chunk_protect(uint32_t a, int access); // 0 none (every access faults), 1 read, 2 read and write
+// Readable and writable holding src's 64 KB, which no other thread sees before they are all there. (Committing and then
+// copying would let a thread that reads the chunk meanwhile see zeros: a vtable slot of 0, a call to address 0.)
+bool chunk_fill(uint32_t a, const void* src);
+// Every thread that touches guest memory registers at its start; world_stop suspends all of them but the caller (no
+// allocation, logging or other locks until world_start).
+void thread_attach();
+void world_stop();
+void world_start();
+// Stops that went on before every other hardware thread was seen to switch (the console; 0 elsewhere).
+uint32_t world_stop_late();
+// The pager's swap file: written and read at 64 KB slots, from the pager thread and from fault handling.
+bool swap_open(const char* path);
+bool swap_write(uint64_t offset, const void* src, uint32_t bytes);
+bool swap_read(uint64_t offset, void* dst, uint32_t bytes);
 // Pin the calling host thread to a hardware thread (console: 0-5; host: ignored).
 void set_hardware_thread(int hw);
 // Pacing: sleep for us microseconds.
@@ -33,4 +56,12 @@ void sleep_us(uint64_t us);
 bool audio_open();
 void audio_push(const int16_t* stereo, int frames);
 int audio_queued_frames();  // frames the device has not played yet
+// The first connected controller, mapped to the Wii U GamePad (input.h VPAD bits; sticks -1..1, +y up). False
+// when there is none (or no controllers on this platform).
+bool pad_read(uint32_t* buttons, float* lx, float* ly, float* rx, float* ry);
+void pad_rumble(bool on);
+// The console's status screen gives the GPU and the display up to the renderer (vulkan4xenon opens both itself), and
+// takes them back if the renderer couldn't start. The test host has no status screen.
+void display_release();
+void display_reclaim();
 }  // namespace plat

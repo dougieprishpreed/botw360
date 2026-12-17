@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # botw360's own console dependencies in $BOTW360_WORK/deps (default /opt/botw360-xsdk/deps). The CTR360-XSDK distro
 # is shared, so other projects' checkouts stay theirs; the toolchain (/opt/ctr360-xsdk/toolchain) is used read only.
-#   xsdk          xenosworks/xsdk at 9e6de98, plus tools/xsdk/patches (forever360's runtime hooks)
-#   vulkan4xenon  xenosworks/vulkan4xenon at 2901d33
+#   xsdk          xenosworks/xsdk at 9e6de98, plus tools/xsdk/patches (forever360's runtime hooks, xost's speed)
+#   vulkan4xenon  xenosworks/vulkan4xenon at 2901d33, plus tools/xsdk/v4x-patches (shaders made off the render thread)
 #   wsl -d CTR360-XSDK -- bash /mnt/f/.../botw360/tools/xsdk/fetch_deps.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -25,18 +25,26 @@ fetch() {   # name url commit
 fetch xsdk https://github.com/xenosworks/xsdk.git 9e6de98
 fetch vulkan4xenon https://github.com/xenosworks/vulkan4xenon.git 2901d33
 
-# Patches: each applied once, recorded by name and SHA-1 (forever360's scheme).
+# Patches: each applied once, recorded by name and SHA-1 (forever360's scheme): patches/ to xsdk, v4x-patches/ to
+# vulkan4xenon.
+apply_patches() {   # tree patch-dir
+	local stamp="$1/.botw360-patches" patch id
+	touch "$stamp"
+	for patch in "$2"/*.patch; do
+		[ -f "$patch" ] || continue
+		id="$(basename "$patch") $(sha1sum < "$patch" | cut -c1-40)"
+		grep -qxF "$id" "$stamp" && continue
+		if git -C "$1" apply --reverse --check "$patch" 2>/dev/null; then echo "$id" >> "$stamp"; continue; fi
+		git -C "$1" apply "$patch" || { echo "patch $(basename "$patch") does not apply to $1"; exit 1; }
+		echo "$id" >> "$stamp"
+		echo "applied $(basename "$patch")"
+	done
+}
 XSDK="$DEPS/xsdk"
-STAMP="$XSDK/.botw360-patches"
-touch "$STAMP"
-for patch in "$HERE"/patches/*.patch; do
-	id="$(basename "$patch") $(sha1sum < "$patch" | cut -c1-40)"
-	grep -qxF "$id" "$STAMP" && continue
-	if git -C "$XSDK" apply --reverse --check "$patch" 2>/dev/null; then echo "$id" >> "$STAMP"; continue; fi
-	git -C "$XSDK" apply "$patch" || { echo "xsdk patch $(basename "$patch") does not apply"; exit 1; }
-	echo "$id" >> "$STAMP"
-	echo "applied $(basename "$patch")"
-done
+apply_patches "$XSDK" "$HERE/patches"
+apply_patches "$DEPS/vulkan4xenon" "$HERE/v4x-patches"
 make -C "$XSDK" -s build/libxsdk.a TOOLCHAIN="$TC"
+# the PC build of xost, at the same sources, for tools/shaders/v4x_precompile (the console's shader cache)
+make -C "$XSDK" -s build/host/libxsc.so
 make -C "$DEPS/vulkan4xenon" -s -j"$(nproc)" XSDK="$XSDK" TOOLCHAIN="$TC" build/libvulkan4xenon.a
 ls -la "$XSDK/build/libxsdk.a" "$DEPS/vulkan4xenon/build/libvulkan4xenon.a"

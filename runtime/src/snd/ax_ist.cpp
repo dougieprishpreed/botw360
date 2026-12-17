@@ -17,6 +17,7 @@
 #include "title_diag.h"
 
 #include "botw_target.h"
+#include "../pager.h"
 #if TARGET_OS_IOS  // iOS port: stack size vs. the VA limit without extended VA (ios/src/vm_ios.cpp)
 size_t botw_ios_stack_size(size_t want);
 #endif
@@ -997,6 +998,7 @@ namespace snd_core
 #endif
 		int r = pthread_create(&s_istHostThread, &attr, [](void*) -> void* {
 			botw_set_thread_name("AX");
+			pager::thread_attach();
 			AXIst_ThreadEntry();
 			return nullptr;
 		}, nullptr);

@@ -5,12 +5,14 @@
 #include "../latte/isa/RegDefines.h"
 #include "GX2.h"
 #include "GX2_Draw.h"
+#include "../gpu_pages.h"
 
 namespace GX2
 {
 	void GX2SetAttribBuffer(uint32 bufferIndex, uint32 sizeInBytes, uint32 stride, void* data)
 	{
 		GX2ReserveCmdSpace(9);
+		gpu_pages::mark(1, memory_getVirtualOffsetFromPointer(data), sizeInBytes);
 		MPTR physicalAddress = memory_virtualToPhysical(memory_getVirtualOffsetFromPointer(data));
 		// write PM4 command
 		gx2WriteGather_submit(
@@ -25,8 +27,14 @@ namespace GX2
 			0xC0000000); // ukn
 	}
 
+	static uint32 index_bytes(GX2IndexType t, uint32 count)
+	{
+		return count * (((uint32)t == 1 || (uint32)t == 9) ? 4 : 2);  // U32_LE / U32, else 16-bit
+	}
+
 	void GX2DrawIndexedEx(GX2PrimitiveMode2 primitiveMode, uint32 count, GX2IndexType indexType, void* indexData, uint32 baseVertex, uint32 numInstances)
 	{
+		gpu_pages::mark(4, memory_getVirtualOffsetFromPointer(indexData), index_bytes(indexType, count));
 		GX2ReserveCmdSpace(3 + 3 + 2 + 2 + 6);
 		gx2WriteGather_submit(
 			// IT_SET_CTL_CONST
@@ -52,6 +60,7 @@ namespace GX2
 
 	void GX2DrawIndexedEx2(GX2PrimitiveMode2 primitiveMode, uint32 count, GX2IndexType indexType, void* indexData, uint32 baseVertex, uint32 numInstances, uint32 baseInstance)
 	{
+		gpu_pages::mark(4, memory_getVirtualOffsetFromPointer(indexData), index_bytes(indexType, count));
 		GX2ReserveCmdSpace(3 + 3 + 3 + 2 + 2 + 6 + 3);
 		gx2WriteGather_submit(
 			// IT_SET_CTL_CONST

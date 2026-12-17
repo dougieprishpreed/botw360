@@ -18,6 +18,7 @@
 #include "guest_table.h"
 #include "diag.h"
 #include "hle.h"
+#include "pager.h"
 #include "thread.h"
 
 std::atomic<bool> g_has_guest_fn_overrides{false};
@@ -75,13 +76,15 @@ static inline void text_set(uint32_t idx, GuestFn fn) { g_text_table[idx] = fn; 
 uint32_t g_text_end = 0;
 uint32_t g_text_span = 0;
 std::shared_mutex g_lock;
-GuestFn g_thunks[mem::kThunkSize / 4];
-const char* g_thunk_names[mem::kThunkSize / 4];
+// The thunk and import-stub tables come from the heap at their first entry (under g_lock), not .bss: on the console
+// the image's end is what it refuses to start (xsdk-xex-image-limit), and these were 3 MB of it.
+GuestFn* g_thunks = nullptr;
+const char** g_thunk_names = nullptr;
 uint32_t g_next_thunk = 0;
 // RPX import stubs live at 0xC0000000+; cover 1 MB (262,144 entries) with a flat O(1) table.
 constexpr uint32_t kStubBase = 0xC0000000u;
 constexpr uint32_t kStubSize = 0x00100000u;
-GuestFn g_stub_table[kStubSize / 4];
+GuestFn* g_stub_table = nullptr;
 std::unordered_map<uint32_t, GuestFn> g_stub_fns;
 std::unordered_map<uint32_t, std::string> g_stub_names;
 std::map<std::string, uint32_t> g_export_thunks;
@@ -129,8 +132,8 @@ __attribute__((noinline)) GuestFn lookup_slow(uint32_t addr) {
         GuestFn fn = text_get(off >> 2);
         if (fn) return fn;
     }
-    if (addr - mem::kThunkBase < mem::kThunkSize) return g_thunks[(addr - mem::kThunkBase) >> 2];
-    if (addr - kStubBase < kStubSize) {
+    if (addr - mem::kThunkBase < mem::kThunkSize) return g_thunks ? g_thunks[(addr - mem::kThunkBase) >> 2] : nullptr;
+    if (addr - kStubBase < kStubSize && g_stub_table) {
         GuestFn fn = g_stub_table[(addr - kStubBase) >> 2];
         if (fn) return fn;
     }
@@ -197,6 +200,14 @@ GuestFn lookup(uint32_t addr) {
 
 uint32_t thunk(GuestFn fn, const char* name) {
     std::unique_lock<std::shared_mutex> l(g_lock);
+    if (!g_thunks) {
+        g_thunks = (GuestFn*)calloc(mem::kThunkSize / 4, sizeof(GuestFn));
+        g_thunk_names = (const char**)calloc(mem::kThunkSize / 4, sizeof(const char*));
+        if (!g_thunks || !g_thunk_names) {
+            LOG("FATAL: no memory for the HLE thunk table");
+            abort();
+        }
+    }
     uint32_t i = g_next_thunk++;
     if (i >= mem::kThunkSize / 4) {
         LOG("FATAL: out of HLE thunks");
@@ -240,6 +251,13 @@ const char* thunk_name(uint32_t addr) {
 void add_import_stub(uint32_t addr, GuestFn fn, const char* lib, const char* name) {
     std::unique_lock<std::shared_mutex> l(g_lock);
     if (addr - kStubBase < kStubSize) {
+        if (!g_stub_table) {
+            g_stub_table = (GuestFn*)calloc(kStubSize / 4, sizeof(GuestFn));
+            if (!g_stub_table) {
+                LOG("FATAL: no memory for the import stub table");
+                abort();
+            }
+        }
         g_stub_table[(addr - kStubBase) >> 2] = fn;
     }
     g_stub_fns[addr] = fn;
@@ -450,6 +468,7 @@ extern "C" PPC_NORETURN void rt_trap(PPCContext* c, uint32_t addr, const char* w
     LOG("FATAL: %s at %08x (thread %s)", why, addr, tn ? tn : "?");
     if (const char* n = dispatch::thunk_name(addr)) LOG("  target is %s", n);
     dump_context(c);
+    pager::fatal_report();
     host_backtrace();
     rt_fatal_exit();
 }

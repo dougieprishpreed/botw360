@@ -1,0 +1,32 @@
+diff --git a/include/xsdk/shader.h b/include/xsdk/shader.h
+index ba8e050..1628edb 100644
+--- a/include/xsdk/shader.h
++++ b/include/xsdk/shader.h
+@@ -57,6 +57,11 @@ enum {
+ 	XSDK_VERTEX_SHORT4N,
+ 	XSDK_VERTEX_USHORT4,
+ 	XSDK_VERTEX_SHORT4,
++	// Three 10-bit numbers and a 2-bit one to a word, x lowest (botw360: the Wii U's 2_10_10_10 normals).
++	XSDK_VERTEX_UDEC4N,
++	XSDK_VERTEX_DEC4N,
++	XSDK_VERTEX_UDEC4,
++	XSDK_VERTEX_DEC4,
+ 	XSDK_VERTEX_FORMATS,
+ };
+ 
+diff --git a/src/shader.c b/src/shader.c
+index 1b3dda8..3f65c11 100644
+--- a/src/shader.c
++++ b/src/shader.c
+@@ -192,6 +192,11 @@ static const VertexFormatInfo vertex_formats[XSDK_VERTEX_FORMATS] = {
+ 	[XSDK_VERTEX_SHORT4N] = { 26, 4, true, true },
+ 	[XSDK_VERTEX_USHORT4] = { 26, 4, false, false },
+ 	[XSDK_VERTEX_SHORT4] = { 26, 4, true, false },
++	// k_2_10_10_10 (xenia:src/xenia/gpu/xenos.h).
++	[XSDK_VERTEX_UDEC4N] = { 7, 4, false, true },
++	[XSDK_VERTEX_DEC4N] = { 7, 4, true, true },
++	[XSDK_VERTEX_UDEC4] = { 7, 4, false, false },
++	[XSDK_VERTEX_DEC4] = { 7, 4, true, false },
+ };
+ 
+ static NTSTATUS reject(const char *why)

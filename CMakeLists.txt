@@ -33,7 +33,9 @@ if(BOTW360_CONSOLE)
   # -Os: the console's image ends near 0x8C000000 (about 160 MB from 0x82000000), and the game's code is about 8 times
   # its 37 MB of PowerPC once translated; -Os with locals (codegen.py) and identity mapping measured 40% smaller than
   # -O1 without (docs/ARCHITECTURE.md, "Code size"). xsdk_link.cmake adds the console's other flags.
-  list(APPEND GUEST_FLAGS -Os)
+  # No unwind tables: nothing unwinds through guest frames (no exceptions, and xsdk has no fault handler), and they
+  # were 6.6 MB of the image.
+  list(APPEND GUEST_FLAGS -Os -fno-asynchronous-unwind-tables)
 else()
   list(APPEND GUEST_FLAGS -O1)
 endif()
@@ -43,11 +45,15 @@ target_compile_options(guest PRIVATE ${GUEST_FLAGS})
 set(RT ${CMAKE_SOURCE_DIR}/runtime/src)
 set(RUNTIME_SOURCES
   ${RT}/cpu.cpp ${RT}/dispatch.cpp ${RT}/loader.cpp ${RT}/log.cpp ${RT}/main.cpp ${RT}/mem.cpp
-  ${RT}/os.cpp ${RT}/region.cpp ${RT}/thread.cpp
-  ${RT}/coreinit/fs.cpp ${RT}/coreinit/ghs.cpp ${RT}/coreinit/mem_heap.cpp ${RT}/coreinit/misc.cpp
+  ${RT}/os.cpp ${RT}/region.cpp ${RT}/thread.cpp ${RT}/switches.cpp
+    ${RT}/gpu_pages.cpp ${RT}/heapwatch.cpp ${RT}/imm.cpp ${RT}/pager.cpp ${RT}/pager_lz4.cpp
+  ${RT}/coreinit/fs.cpp ${RT}/coreinit/packfs.cpp ${RT}/coreinit/ghs.cpp ${RT}/coreinit/mem_heap.cpp ${RT}/coreinit/misc.cpp
   ${RT}/coreinit/sync.cpp ${RT}/coreinit/time_alarm.cpp
   ${RT}/misc/system_hle.cpp ${RT}/misc/swkbd.cpp
   ${RT}/latte/latte_cp.cpp ${RT}/latte/addrlib/LatteAddrLib.cpp ${RT}/latte/addrlib/LatteAddrLib_Coord.cpp
+  ${RT}/latte/render/census.cpp ${RT}/latte/shader/r700_decode.cpp ${RT}/latte/shader/spirv.cpp
+  ${RT}/latte/shader/translate.cpp ${RT}/latte/render/vk_ctx.cpp ${RT}/latte/render/textures.cpp
+  ${RT}/latte/render/renderer.cpp
   ${RT}/diag.cpp ${RT}/botw360_stubs.cpp
   ${RT}/input/pad_hle.cpp ${RT}/input/input.cpp ${RT}/input/motion.cpp
   ${RT}/audio/output.cpp ${RT}/misc/h264.cpp ${RT}/misc/zlib125.cpp
@@ -79,6 +85,17 @@ target_compile_options(bz PRIVATE -O2 -w)
 
 add_executable(botw360 ${RUNTIME_SOURCES} $<TARGET_OBJECTS:guest>)
 target_link_libraries(botw360 PRIVATE bz)
+# Vulkan: vulkan4xenon on the console (tools/xsdk/fetch_deps.sh builds it), the system's loader on the test host
+# (lavapipe draws there, headless)
+if(BOTW360_CONSOLE)
+  set(BOTW360_V4X_DIR "/opt/botw360-xsdk/deps/vulkan4xenon" CACHE PATH "vulkan4xenon, with build/libvulkan4xenon.a")
+  target_include_directories(botw360 SYSTEM PRIVATE ${BOTW360_V4X_DIR}/third_party/vulkan-headers/include
+    ${BOTW360_V4X_DIR}/include)
+  target_link_libraries(botw360 PRIVATE ${BOTW360_V4X_DIR}/build/libvulkan4xenon.a)
+  set_property(TARGET botw360 APPEND PROPERTY LINK_DEPENDS ${BOTW360_V4X_DIR}/build/libvulkan4xenon.a)
+else()
+  target_link_libraries(botw360 PRIVATE vulkan)
+endif()
 target_include_directories(botw360 PRIVATE ${CMAKE_SOURCE_DIR}/runtime/include ${RT} ${BOTW360_GENERATED})
 target_compile_options(botw360 PRIVATE -O2 -fno-strict-aliasing -Wno-unused-parameter)
 if(BOTW360_CONSOLE)

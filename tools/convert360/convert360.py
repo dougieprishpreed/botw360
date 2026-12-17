@@ -7,12 +7,14 @@
   4. where to put it: the folder that holds (or will hold) default.xex, normally the USB drive's botw360 folder.
 It writes there
   data/code, data/meta     the update's (U-King.rpx is checked against the version the port was built for)
-  data/content             the game's files, the update's where it has one
-  data/aoc                 the DLC's content, when given
-  data/longnames.txt       full names of the files stored shortened: the console's own drive (FATX) takes names of
-                           at most 42 characters, and the runtime maps them back
+  data/game.idx, game.000, ...
+                           the game's content (the update's files where it has them) and the DLC's, packed into a
+                           few files under 2 GB (datapack.py): 53,000 loose files copy to a USB drive for hours and
+                           are slow to open on the console. The DLC's voices in languages the USA release cannot
+                           choose are left out.
   user/                    saves and logs (made once, never cleared)
-A run again copies only what changed, so it can resume one that stopped.
+A run again copies only what changed and keeps packs made from the same files. Loose content and aoc folders an
+earlier 360convert wrote are removed once the packs are made.
 
 A disc image is decrypted with Maschell's JWUDTool (github.com/Maschell/JWUDTool, GPL-3.0; not part of botw360), which
 needs Java 8 or later. Put JWUDTool-0.4.jar beside 360convert.cmd or the image, and the keys beside the image:
@@ -31,6 +33,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import datapack  # noqa: E402
 import gamefiles  # noqa: E402
 
 BASE_TITLE = "00050000101C9400"
@@ -174,10 +177,23 @@ def copy_tree(files, out):
             rate = done / max(last - t0, 1e-3) / 2**20
             print(f"\r  {done / 2**30:5.1f} of {total / 2**30:.1f} GB ({rate:.0f} MB/s)   ", end="", flush=True)
     print(f"\r  {total / 2**30:.1f} GB in {len(files)} files ({copied} copied)                    ")
-    # the full names of the ones stored shortened for FATX (gamefiles.fatx_name)
-    with open(os.path.join(out, gamefiles.LONGNAMES), "w", encoding="utf-8", newline="\n") as f:
-        f.writelines(n + "\n" for n in sorted(longs))
-    print(f"  {len(longs)} names longer than {gamefiles.FATX_MAX} characters stored shortened (FATX)")
+    # the full names of the ones stored shortened for FATX (gamefiles.fatx_name), when there are any
+    names = os.path.join(out, gamefiles.LONGNAMES)
+    if longs:
+        with open(names, "w", encoding="utf-8", newline="\n") as f:
+            f.writelines(n + "\n" for n in sorted(longs))
+        print(f"  {len(longs)} names longer than {gamefiles.FATX_MAX} characters stored shortened (FATX)")
+    elif os.path.exists(names):
+        os.remove(names)
+
+
+def remove_loose(data):
+    """The loose content and aoc folders an earlier 360convert wrote, now in the packs."""
+    for name in ("content", "aoc"):
+        path = os.path.join(data, name)
+        if os.path.isdir(path):
+            print(f"  removing the loose {name} folder an earlier run wrote (now in the packs)")
+            shutil.rmtree(path)
 
 
 def main():
@@ -218,8 +234,13 @@ def main():
             base = decrypt_image(game, work)
         gamefiles.check_title(base, "game")
         files = gamefiles.merged(base, update, dlc)
-        print(f"Copying the game's files to {os.path.join(out, 'data')}")
-        copy_tree(files, os.path.join(out, "data"))
+        data = os.path.join(out, "data")
+        loose = {rel: src for rel, src in files.items() if not rel.startswith(datapack.TREES)}
+        print(f"Copying the game's code and metadata to {data}")
+        copy_tree(loose, data)
+        print(f"Packing the game's content{' and the DLC' if dlc else ''} into {data}")
+        datapack.build(files, data, skip=datapack.unreachable_voice)
+        remove_loose(data)
     os.makedirs(os.path.join(out, "user"), exist_ok=True)
     with open(os.path.join(out, "README.txt"), "w", encoding="utf-8") as f:
         f.write("botw360: Breath of the Wild for the Xbox 360, prepared by 360convert from your own copy.\n"

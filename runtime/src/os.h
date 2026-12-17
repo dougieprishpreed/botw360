@@ -21,6 +21,7 @@ void request_exit(int code);
 uint32_t default_heap_alloc(uint32_t size, int32_t align);
 void default_heap_free(uint32_t ptr);
 uint32_t mem2_bound_start();
+uint32_t mem2_bound_end();  // MEM2's default heap: [mem2_bound_start, mem2_bound_end)
 void init_heaps();
 void init_time();
 }  // namespace os

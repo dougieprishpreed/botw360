@@ -2,38 +2,54 @@
 
 Read this first. docs/ARCHITECTURE.md explains the design; docs/BUILDING.md has the build steps.
 
-## Where it stands (2026-12-17)
+## Where it stands (2026-12-17, night)
 
 - The recompiler covers all of v208's U-King.rpx: 201,784 functions, 9,346,146 instructions, 1,125 units.
-- The test host (Linux, WSL distro CTR360-XSDK) boots the game to an idle loop with no drawing.
-  - Measured over 180 s: 43 guest threads, ~28-30 fps flips, 312 MB of guest memory touched (MEM2 307, overlay 4.8).
-  - Host stacks peak at 28 KB.
-  - That holds for both the context-register build (run7) and the locals-mode console variant (run11).
-- Console: the runtime builds for xSDK. The first console build of the paged resident set
-  (`work/generated-console`) is the boot probe staged for hardware. Until the game draws, the console shows its log
-  on screen; `default.log` beside default.xex keeps it.
-- Not on hardware yet: the code cache (`code.pak`), the audio thread, the demand-commit fault handler under this
-  game's load, and the FATX name mapping.
+- The test host (Linux, WSL distro CTR360-XSDK) runs the scripted route into the open world: title, new game, the
+  Great Plateau, and the save (`game_data.sav`).
+- The renderer (GX2 command stream -> vulkan4xenon on the console, lavapipe on the test host) draws the frames:
+  about 1,900 of 2,150 draws a frame on the route's title scene; the rest are shaders with loops (the translator
+  refuses them). The TV image is no longer black. Found and fixed on the way: the lighting classification's AND,
+  depth-only pixel shaders, stale colour targets shrinking the framebuffer to 64x3, 0 * INF, the alpha test.
+  - Still wrong: the title scene comes out as a soft, fog-coloured blur. Every pixel of the material-class depth
+    buffer (0CA5E000) holds 4/255, so one class shader (ps 3C465900) lights the whole screen. The main depth and the
+    linear depth hold sane values (`[render] stats` lines).
+  - Frames before the title (boot, frame 300-1200) are black under the game's own loading pane, as they should be.
+- Memory: the game needs about 1.39 GB of address space (950 MB root heap + the 448 MB overlay arena); the console has
+  1.27 GB of it for the guest and 512 MB of RAM.
+  - Layout B (the console's; `BOTW360_LAYOUT=B` on the host) places the overlay arena below 0x2C700000 and a 768 MB
+    MEM2 heap in the 64 KB-page space at 0x40000000 (docs/ARCHITECTURE.md, "Guest memory map").
+  - Heap trims fit the root heap in 768 MB: 13 immediates the game hard-codes, set by `runtime/src/imm.cpp`.
+    Measured peaks are in its comments (`BOTW360_HEAP_WATCH=1`). StagePreActorCache must stay 22 MB.
+  - The pager keeps a budget of guest memory resident (docs/ARCHITECTURE.md, "Memory paging"). The host route with
+    `BOTW360_PAGER_MB=280` reaches the save with about 600 MB in the swap file (runP9).
+- Console: the runtime builds for xSDK. The pager is on by default and keeps 64 MB of the console's memory free.
+- Not seen on hardware yet: the code cache (`code.pak`), the pager and its swap file, the audio thread and the FATX
+  name mapping.
 
-## The staged candidate (2026-12-17)
+## The staged candidate (2026-12-17, third)
 
-`out/stage/botw360` (14.43 GB, 53,809 files) is the folder to copy to the USB drive's root as `botw360`:
+`out/stage/botw360` (13.79 GB, 584 files) is the folder to copy to the USB drive as `botw360`. It is copied to the
+user's `E:\Apps\botw360` (default.xex and code.pak checked by SHA-256, the shader folder file by file):
 
-- `default.xex`: 45 MB.
-- `data/`: the merged game, update v208 and DLC, made by 360convert, plus `code.pak` (267 MB) and
-  `longnames.txt`.
+- `default.xex`: 120 MB (image 0x82000000-0x8B930000, 153.2 MB; the limit is 0x8BBD0000). It has the renderer
+  fixes above (target trim, alpha test, the 0 * INF clamps, depth-only pixel shaders).
+- `data/code.pak`: 176 MB, 1,103 modules, 139,822 functions. It was made with this default.xex; a pack from another
+  build is refused (`[code] ... belongs to another build`).
+- `data/game.000`-`game.006` and `game.idx`: content and aoc, 47,976 files in 7 packs (13.46 GB), made by 360convert.
+  The DLC's EUde/EUes/EUit/EUru/JPja voices (708 MB) are left out. `data/code` and `data/meta` stay loose.
+- `user/shaders/xsc-1214820776aa1b6d`: 541 precompiled shaders and `refused.txt` (16 xost refuses), made fresh
+  from the current translator's SPIR-V (runs render18, render22 and render23: 557 modules). The translator changes
+  gave most shaders new hashes, so the earlier cache's files would never have been found.
 - `user/`: saves and logs.
 
 Checks run on it:
 
-- stage.py: every name fits FATX and no file reaches 4 GB.
-- The test host boots from its `data/` exactly as from `work/game` (run12-staged).
-- fs.cpp's own mapping code, compiled with a driver, finds all 2,075 long-named files and maps each name back.
-- One packed module was relocated at a trial address and disassembled. Its islands land on their main-image
-  symbols.
-
-code.pak was made against this default.xex: a pack from another build is refused (`[code] ... belongs to another
-build`).
+- stage.py: the packs check out (`datapack.py check`), every name fits FATX, no file reaches 4 GB.
+- The test host boots from its `data/` (packboot1): 1,948 frames in 100 s and 1,065 MB of guest memory touched, as
+  from the loose `work/game`, with no file misses.
+- The first candidate's checks still hold for the code pack (relocation trial) and the FATX names of `code/` and
+  `meta/`.
 
 ## What a console boot test should show
 
@@ -42,15 +58,28 @@ The status screen's log lines, then the same lines as the test host's runtime.lo
 1. The loader skipping the code and import sections.
 2. `heaps:` and `thread main running`.
 3. A rising thread count.
-4. `[beat]` lines with frames counting up and "draws skipped".
+4. `packs: 47976 files of content and aoc in 7 packs (13.46 GB)`. Without it the game finds none of its files.
+5. `[beat]` lines with frames counting up, and `[render] frame N drawn` lines: draws drawn of draws met, and
+   `N waiting on shaders` (a shader missing from the cache, compiling on a worker thread).
 
 Things to look for in default.log:
 
 - `[code]` lines. Each module load is logged with its time. `FATAL: [code] the code cache is full` means
   `BOTW360_JIT_POOL_MB` is too small.
-- `[fault]` lines. A demand-commit failure means the console is out of memory, which is the main risk: 312 MB of
-  guest memory is touched before anything draws.
+- `[imm]`: the heap sizes for layout B. A warning there means the MEM2 heap came out under 768 MB.
+- `[pager]` lines:
+  - At start: `NtSuspendThread found, NtResumeThread found, spinners up`, then `on: ... MB managed`, the budget and
+    the swap file (`user\botw360.swap`). "could not be opened" means no swapping: the ring alone holds what goes
+    out.
+  - Every 10 s: resident, ring and swap sizes, and how many chunks went out and came back. Ring and swap restores
+    are each a stop of every guest thread: their counts and microseconds say what paging costs on the console.
+  - `stops went on before every thread switched`: a spinner was held off (by the audio feeder, say). A few are
+    harmless; many mean the stop's confirmation isn't working.
+- `[fault]` lines. A demand-commit failure means the console is out of memory. The game touches about 1 GB of guest
+  memory on the way into the open world; the pager has to hold that to its budget.
 - `FS ... miss` for a name over 42 characters means the FATX mapping (fs.cpp `fatx_disk`) missed a path.
+- `[render] skipped xN: <reason>` totals: draws left out and why. `shader refused by xost` and the translator's
+  reasons are shaders the console cannot draw yet.
 
 ## Locals mode: what the boot found
 
@@ -69,11 +98,16 @@ Things to look for in default.log:
 
 ## Next
 
-1. Hardware: the user's boot test of the staged probe. Read default.log against the list above.
-2. A renderer: the GX2 command stream to vulkan4xenon. Draws are skipped today.
-3. Resident set: a longer coverage run (title screen, then into the game once it draws) to cut code-cache stalls.
-4. Code-cache eviction (version 1 stops when the pool is full).
-5. Memory: find what the 307 MB of MEM2 at boot is, and how much is the game zero-filling heaps it hasn't used yet.
+1. Hardware: the user's boot test of the staged candidate. Read default.log against the list above.
+2. The renderer's blurred title scene: why the classification pass (draw before the class passes, ps 37906000,
+   `p_8164048942c0707e`) writes 4/255 for every pixel. It reads the 8_8 G-buffer target 0BCCF000 with channel
+   selects (R, R, R, 1); look at what the G-buffer draws write into it and at the class shader's inputs.
+3. Loops in shaders: about 470 captured shaders use DX10 loops with data-dependent breaks; the translator is
+   predication-based and refuses them (about 235 draws a frame). They need SPIR-V loops.
+4. Pager cost on the console. Each ring or swap restore stops every registered thread: about 70 NtSuspendThread
+   calls, then the same number of resumes. Threads parked in a runtime wait could skip the stop: they would check a
+   gate when they wake.
+5. Code-cache eviction. Version 1 stops when the pool is full.
 
 ## Rules for this project
 

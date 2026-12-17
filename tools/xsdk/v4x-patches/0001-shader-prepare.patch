@@ -1,0 +1,171 @@
+diff --git a/include/vulkan4xenon.h b/include/vulkan4xenon.h
+index 2d5b541..3be40bc 100644
+--- a/include/vulkan4xenon.h
++++ b/include/vulkan4xenon.h
+@@ -103,6 +103,13 @@ typedef struct {
+ 
+ V4xShaderCounts v4x_shader_counts(void);
+ 
++// botw360: reads from the cache, or compiles, the shader for this SPIR-V, and with instanced the variant an instanced
++// pipeline takes too, and keeps it on the device, so a module or pipeline made from it later reads and compiles
++// nothing; for a thread of the title's own, as a compile takes from milliseconds to seconds. False where xost refuses
++// it. v4x_shader_prepared says whether that's done, reading and compiling nothing.
++bool v4x_prepare_shader(VkDevice device, const uint32_t *code, uint32_t size_bytes, bool instanced);
++bool v4x_shader_prepared(VkDevice device, const uint32_t *code, uint32_t size_bytes, bool instanced);
++
+ // What render passes did to eDRAM since the device was made: images drawn back for a load op, and resolves made to
+ // clear for a clear op, each where eDRAM didn't already hold what the pass begins with; resolves passes' ends put off,
+ // as nothing read the image before its next pass, and those made later all the same.
+diff --git a/src/device.c b/src/device.c
+index 2e5f472..a6c609e 100644
+--- a/src/device.c
++++ b/src/device.c
+@@ -76,10 +76,16 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
+ 		v4x_host_free(allocator, device);
+ 		return VK_ERROR_INITIALIZATION_FAILED;
+ 	}
++	if (pthread_mutex_init(&device->compile_lock, NULL) != 0) {
++		(void)pthread_mutex_destroy(&device->shaders_lock);
++		v4x_host_free(allocator, device);
++		return VK_ERROR_INITIALIZATION_FAILED;
++	}
+ 	const NTSTATUS status = xsdk_gpu_open();
+ 	if (!NT_SUCCESS(status)) {
+ 		xsdk_log_write("vulkan4xenon: xsdk_gpu_open failed: 0x%08X", (unsigned)status);
+ 		(void)pthread_mutex_destroy(&device->shaders_lock);
++		(void)pthread_mutex_destroy(&device->compile_lock);
+ 		v4x_host_free(allocator, device);
+ 		return VK_ERROR_INITIALIZATION_FAILED;
+ 	}
+@@ -94,6 +100,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(VkPhysicalDevice physicalDevice, c
+ 		if (!NT_SUCCESS(closed))
+ 			xsdk_log_write("vulkan4xenon: xsdk_gpu_close failed: 0x%08X", (unsigned)closed);
+ 		(void)pthread_mutex_destroy(&device->shaders_lock);
++		(void)pthread_mutex_destroy(&device->compile_lock);
+ 		v4x_host_free(allocator, device);
+ 		return blit;
+ 	}
+diff --git a/src/objects.h b/src/objects.h
+index 5dc79af..a4216f1 100644
+--- a/src/objects.h
++++ b/src/objects.h
+@@ -238,6 +238,9 @@ struct VkDevice_T {
+ 	// Shaders compiled on the console (shader.c), kept till the device goes; shaders_lock guards them, as Vulkan lets
+ 	// modules be made on several threads.
+ 	pthread_mutex_t shaders_lock;
++	// Held while a shader is read from the cache or compiled, outside shaders_lock, so a thread looking for a shader
++	// already kept never waits on another's compile (botw360).
++	pthread_mutex_t compile_lock;
+ 	V4xShader **shaders;
+ 	uint32_t shader_count;
+ 	uint32_t shader_capacity;
+diff --git a/src/shader.c b/src/shader.c
+index 3fd30c8..622bc02 100644
+--- a/src/shader.c
++++ b/src/shader.c
+@@ -370,10 +370,17 @@ static V4xShader *compile(VkDevice device, const uint32_t *code, uint32_t size_b
+ 	options.instanced = instanced;
+ 	XsdkXscShader compiled;
+ 	const uint64_t start = now_us();
+-	const XsdkXscStatus status = xsdk_xsc_compile(code, size_bytes / sizeof(uint32_t), &options, &compiled);
+-	const uint64_t us = now_us() - start;
++	XsdkXscStatus status = xsdk_xsc_compile(code, size_bytes / sizeof(uint32_t), &options, &compiled);
+ 	const unsigned high = (unsigned)(hash >> 32);
+ 	const unsigned low = (unsigned)hash;
++	// The optimiser's rewrites can stretch values' lives past the registers where the program as written fits
++	// (botw360).
++	if (status == XSDK_XSC_REGISTERS) {
++		xsdk_log_write("vulkan4xenon: SPIR-V %08X%08X over the registers optimised, compiled as written", high, low);
++		options.optimize = false;
++		status = xsdk_xsc_compile(code, size_bytes / sizeof(uint32_t), &options, &compiled);
++	}
++	const uint64_t us = now_us() - start;
+ 	if (status != XSDK_XSC_OK) {
+ 		// xsdk:include/xsdk/xsc.h, XsdkXscStatus.
+ 		static const char *const statuses[] = { "ok", "refused", "registers", "bad value", "malformed",
+@@ -443,20 +450,37 @@ static V4xShader *cached_or_compiled(
+ 	return shader;
+ }
+ 
+-// The shader this device made from this SPIR-V and option before, else one read or compiled now and kept.
++static const V4xShader *kept_now(VkDevice device, uint64_t hash, uint32_t size_bytes, bool instanced)
++{
++	(void)pthread_mutex_lock(&device->shaders_lock);
++	const V4xShader *const found = kept(device, hash, size_bytes, instanced);
++	(void)pthread_mutex_unlock(&device->shaders_lock);
++	return found;
++}
++
++// The shader this device made from this SPIR-V and option before, else one read or compiled now and kept. The read or
++// compile holds compile_lock alone, so other threads find kept shaders meanwhile (botw360: the title compiles on a
++// thread of its own while it draws).
+ static const V4xShader *compiled_shader(
+ 	VkDevice device, const uint32_t *code, uint32_t size_bytes, uint64_t hash, bool instanced)
+ {
+-	(void)pthread_mutex_lock(&device->shaders_lock);
+-	const V4xShader *found = kept(device, hash, size_bytes, instanced);
++	const V4xShader *found = kept_now(device, hash, size_bytes, instanced);
++	if (found)
++		return found;
++	(void)pthread_mutex_lock(&device->compile_lock);
++	found = kept_now(device, hash, size_bytes, instanced);
+ 	if (!found) {
+ 		V4xShader *const shader = cached_or_compiled(device, code, size_bytes, hash, instanced);
+-		if (shader && !keep(device, shader))
+-			v4x_host_free(v4x_host_device_allocator(device, NULL), shader);
+-		else
+-			found = shader;
++		if (shader) {
++			(void)pthread_mutex_lock(&device->shaders_lock);
++			if (keep(device, shader))
++				found = shader;
++			(void)pthread_mutex_unlock(&device->shaders_lock);
++			if (!found)
++				v4x_host_free(v4x_host_device_allocator(device, NULL), shader);
++		}
+ 	}
+-	(void)pthread_mutex_unlock(&device->shaders_lock);
++	(void)pthread_mutex_unlock(&device->compile_lock);
+ 	return found;
+ }
+ 
+@@ -469,6 +493,7 @@ void v4x_shader_release(VkDevice device)
+ 	device->shaders = NULL;
+ 	device->shader_count = device->shader_capacity = 0;
+ 	(void)pthread_mutex_destroy(&device->shaders_lock);
++	(void)pthread_mutex_destroy(&device->compile_lock);
+ }
+ 
+ VKAPI_ATTR VkResult VKAPI_CALL vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *pCreateInfo,
+@@ -510,6 +535,31 @@ const V4xShader *v4x_shader_instanced(VkDevice device, const ShaderModule *modul
+ 		: compiled_shader(device, (const uint32_t *)(module + 1), module->spirv_size_bytes, module->spirv_hash, true);
+ }
+ 
++// The plain shader, and for instanced the variant an instanced pipeline takes: the bundle's, or kept by the device.
++static bool prepared(VkDevice device, uint64_t hash, uint32_t size_bytes, bool instanced, bool compile,
++	const uint32_t *code)
++{
++	const V4xShader *plain = in_bundle(&v4x_shader_bundle, hash, size_bytes, false);
++	if (!plain)
++		plain = compile ? compiled_shader(device, code, size_bytes, hash, false) : kept_now(device, hash, size_bytes, false);
++	if (!plain || !instanced || has_instance_group(plain))
++		return plain != NULL;
++	if (in_bundle(&v4x_shader_bundle, hash, size_bytes, true))
++		return true;
++	return (compile ? compiled_shader(device, code, size_bytes, hash, true) : kept_now(device, hash, size_bytes, true)) !=
++		NULL;
++}
++
++bool v4x_prepare_shader(VkDevice device, const uint32_t *code, uint32_t size_bytes, bool instanced)
++{
++	return prepared(device, spirv_hash(code, size_bytes), size_bytes, instanced, true, code);
++}
++
++bool v4x_shader_prepared(VkDevice device, const uint32_t *code, uint32_t size_bytes, bool instanced)
++{
++	return prepared(device, spirv_hash(code, size_bytes), size_bytes, instanced, false, code);
++}
++
+ VKAPI_ATTR void VKAPI_CALL vkDestroyShaderModule(
+ 	VkDevice device, VkShaderModule shaderModule, const VkAllocationCallbacks *pAllocator)
+ {

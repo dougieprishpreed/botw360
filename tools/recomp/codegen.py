@@ -323,9 +323,24 @@ class Generator:
         return [f'rt_trap(c, 0x{i.addr:08x}u, "unsupported {i.op} {i.word:08x}");']
 
     # ---- instructions ---------------------------------------------------------------------
-    # Game constants a target may move (ppc.h): address -> (the literal the instruction makes, the macro instead). The
-    # overlay arena's heap is made at a fixed 0xA0000000, 448 MB (mem.h kOverlay); the console has no such range.
-    IMM_PATCH = {0x030aa5f4: ("0x1c000000u", "PPC_OVERLAY_SIZE"), 0x030aa600: ("0xa0000000u", "PPC_OVERLAY_BASE")}
+    # Game constants the runtime sets (runtime/src/imm.h, botw360_imm[]): address -> (the literal the instruction makes,
+    # the slot instead). The overlay arena's heap is made at a fixed 0xA0000000, 448 MB, a range the console has no
+    # memory at; the resource heaps are sized for the Wii U's 1 GB and the console fits them smaller (imm.cpp).
+    IMM_PATCH = {
+        0x030aa5f4: ("0x1c000000u", "botw360_imm[0]"),  # overlay arena size
+        0x030aa600: ("0xa0000000u", "botw360_imm[1]"),  # overlay arena base
+        0x0340f3f4: ("0x09400000u", "botw360_imm[2]"),  # ForResourceS bytes
+        0x0340f358: ("0x10e00000u", "botw360_imm[3]"),  # ForResourceL bytes - 1 MB (the game adds 2 MB, takes 1)
+        0x0340f36c: ("0x0eb00000u", "botw360_imm[4]"),  # the same in the game's other memory setting
+        0x0340f31c: ("(uint32_t)105", "botw360_imm[5]"),  # CompactedHeap(Main) MB
+        0x0340f32c: ("(uint32_t)135", "botw360_imm[6]"),  # the same in the game's other memory setting
+        0x033901bc: ("0x09600000u", "botw360_imm[7]"),  # StarterPackMgr's arena, in ForResourceL (title packs)
+        0x037da834: ("0x02f80000u", "botw360_imm[8]"),  # SoundResource bytes - 0x3000 (the game adds it)
+        0x0338cd80: ("0x01600000u", "botw360_imm[9]"),  # StagePreActorCache bytes
+        0x037fd6a4: ("0x01e00000u", "botw360_imm[10]"),  # HavokMainHeap bytes
+        0x037c0efc: ("(uint32_t)85", "botw360_imm[11]"),  # PlacementMgr MB - 5 (the game adds 5)
+        0x037c0f0c: ("(uint32_t)75", "botw360_imm[12]"),  # the same in the game's smaller stage setting
+    }
 
     def insn(self, fn: Function, i: ppc.Insn, callees: set[str], labels: set[int]) -> tuple[list[str], bool]:
         """Returns (C++ lines, falls through)."""

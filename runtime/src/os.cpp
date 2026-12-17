@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <atomic>
 #include <chrono>
@@ -9,8 +10,14 @@
 #include <thread>
 
 #include "hle.h"
+#include "latte/render/census.h"
+#include "latte/render/renderer.h"
 #include "platform.h"
+#include "switches.h"
 #include "latte/latte.h"
+#include "gpu_pages.h"
+#include "heapwatch.h"
+#include "mem.h"
 #include "thread.h"
 
 std::atomic<uint64_t> g_game_frames{0};
@@ -55,10 +62,52 @@ static void dump_coverage() {
 }
 #endif
 
+#if !defined(__XSDK__)
+// BOTW360_WS=<seconds> (test host): the guest memory the game used in each window of that many seconds (pages with
+// their referenced bit set, from /proc/self/smaps, cleared through /proc/self/clear_refs at each window's start):
+// what a console that keeps only recently used pages resident would need.
+static void working_set(int s) {
+    static const int every = switches::get("BOTW360_WS") ? atoi(switches::get("BOTW360_WS")) : 0;
+    if (every <= 0 || s % every) return;
+    FILE* f = fopen("/proc/self/smaps", "r");
+    if (!f) return;
+    const uintptr_t lo = (uintptr_t)g_mem, hi = lo + (1ull << 32);
+    char line[256];
+    bool in = false;
+    uint64_t window = 0, overlay = 0;
+    uintptr_t a = 0;
+    while (fgets(line, sizeof line, f)) {
+        uintptr_t b, e;
+        if (sscanf(line, "%lx-%lx ", &b, &e) == 2 && strchr(line, '-') < strchr(line, ' ')) {
+            in = b >= lo && e <= hi + 0x10000;
+            a = b;
+            continue;
+        }
+        unsigned long kb;
+        if (in && sscanf(line, "Referenced: %lu kB", &kb) == 1) {
+            if (a - lo >= mem::overlay_base() && a - lo < (uint64_t)mem::overlay_base() + mem::kOverlaySize)
+                overlay += kb;
+            else
+                window += kb;
+        }
+    }
+    fclose(f);
+    if (FILE* c = fopen("/proc/self/clear_refs", "w")) {
+        fputs("1", c);
+        fclose(c);
+    }
+    LOG("[ws] used in the last %d s: MEM2 and the rest %.1f MB, overlay %.1f MB, total %.1f MB", every, window / 1024.0,
+        overlay / 1024.0, (window + overlay) / 1024.0);
+}
+#endif
+
 void host_main_loop() {
     uint64_t last_frames = 0;
     for (int s = 1;; s++) {
         plat::sleep_us(1000000);
+#if !defined(__XSDK__)
+        working_set(s);
+#endif
         if (s % 5 == 0) {
             uint64_t f = latte::frames();
             LOG("[beat] %ds frames %llu (+%llu) draws skipped %llu, guest touched %llu MB, host free %llu MB", s,
@@ -68,6 +117,10 @@ void host_main_loop() {
             last_frames = f;
         }
         if (s % 30 == 0) mem::log_regions("periodic");
+        if (s % 30 == 0) {
+            latte::render::census_report();
+            latte::render::renderer_report();
+        }
 #if defined(BOTW360_COVERAGE)
         if (s % 30 == 0) dump_coverage();
 #endif
@@ -76,9 +129,13 @@ void host_main_loop() {
 #if defined(BOTW360_COVERAGE)
             dump_coverage();
 #endif
+            latte::render::census_report();
+            latte::render::renderer_report();
             threads::dump();
             threads::log_stack_use();
             mem::log_regions("at the end");
+            heapwatch::report();
+            if (const char* d = switches::get("BOTW360_DUMP_MEM")) gpu_pages::dump(d);
             plat::log_flush();
             _Exit(0);
         }

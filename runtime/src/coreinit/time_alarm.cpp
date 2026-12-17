@@ -14,6 +14,7 @@
 #include "hle.h"
 #include "os.h"
 #include "thread.h"
+#include "../pager.h"
 
 namespace {
 constexpr uint64_t kHz = 62156250;
@@ -52,6 +53,7 @@ void arm(uint32_t a, uint64_t deadline, uint64_t period, uint32_t handler) {
 }
 
 void alarm_thread() {
+    pager::thread_attach();
     threads::GuestThread* t = threads::adopt_host_thread("alarms", 0x10000, 1);
     for (;;) {
         uint32_t a = 0, handler = 0;

@@ -8,11 +8,16 @@
 
 #include <string>
 
+#include "gpu_pages.h"
 #include "hle.h"
 #include "loader.h"
 #include "os.h"
+#include "heapwatch.h"
+#include "coreinit/packfs.h"
+#include "pager.h"
 #include "platform.h"
 #include "region.h"
+#include "switches.h"
 #include "thread.h"
 
 extern "C" int g_trace_hle;
@@ -31,17 +36,26 @@ extern "C" PPC_NORETURN void rt_fatal_exit(void) {
 }
 
 #if !defined(__XSDK__)
+#include <errno.h>
 #include <signal.h>
 static void on_fault(int sig, siginfo_t* si, void*) {
     uintptr_t a = (uintptr_t)si->si_addr, base = (uintptr_t)g_mem;
     if (a >= base && a < base + (1ull << 32) + 0x10000) {
         const uint32_t g = (uint32_t)(a - base);
+        const int e = errno;  // the pager's system calls must not change what the interrupted code sees
+        if (pager::fault(g)) {  // a chunk the pager took out: it is back, the access runs again
+            errno = e;
+            return;
+        }
         if (g >= loader::main_module().text_start && g < loader::main_module().text_end)
             LOG("FATAL: signal %d: guest read of its own code at %08x (not in guest memory: loader.cpp)", sig, g);
         else LOG("FATAL: signal %d: guest memory access at %08x", sig, g);
     }
     else
         LOG("FATAL: signal %d: host access at %p", sig, (void*)a);
+    // BOTW360_DUMP_MEM: guest memory as it was at the fault (tools/mem/memcensus.py, the heap scans)
+    if (const char* d = switches::get("BOTW360_DUMP_MEM")) gpu_pages::dump(d);
+    heapwatch::report();
     threads::GuestThread* t = threads::current();
     rt_trap(t ? &t->ctx : nullptr, 0, "signal (ctx registers may be stale)");
 }
@@ -70,8 +84,12 @@ int botw360_main(int argc, char** argv) {
     sigaction(SIGILL, &sa, nullptr);
 #endif
     plat::install_fault_handler();
+    packfs::init(g_game_root);
     region::init(g_game_root, "");
     mem::init();
+    pager::init();
+    pager::thread_attach();
+    heapwatch::start();
     dispatch::init();
     if (!loader::load_main(g_game_root + "/code/U-King.rpx")) {
         LOG("cannot load %s/code/U-King.rpx", g_game_root.c_str());

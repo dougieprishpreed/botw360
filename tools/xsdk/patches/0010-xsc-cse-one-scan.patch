@@ -1,0 +1,80 @@
+diff --git a/src/xsc_optimize.c b/src/xsc_optimize.c
+index b2200ee..3213893 100644
+--- a/src/xsc_optimize.c
++++ b/src/xsc_optimize.c
+@@ -72,6 +72,9 @@ typedef struct {
+ 	// Each temp a move writes before the op common_subexpressions is at.
+ 	uint8_t *moved;
+ 	size_t moved_capacity;
++	// The ops common_subexpressions removes when its scan ends, in program order.
++	XscOp **doomed;
++	size_t doomed_capacity;
+ 	// Each op's results' ranges, RANGE_SLOTS an op, as fold_by_ranges finds them.
+ 	Range *ranges;
+ 	size_t range_capacity;
+@@ -435,6 +438,24 @@ static void remove_ops(Optimizer *o, XscOp *const *doomed, size_t doomed_count)
+ 	}
+ }
+ 
++// remove_ops for ops listed in the order the stages hold them, in one pass (botw360).
++static void remove_in_order(Optimizer *o, XscOp *const *doomed, size_t doomed_count)
++{
++	size_t d = 0;
++	for (size_t si = 0; si < o->p->stage_count; si++) {
++		XscStage *const stage = &o->p->stages[si];
++		size_t kept = 0;
++		for (size_t i = 0; i < stage->count; i++) {
++			if (d < doomed_count && stage->ops[i] == doomed[d]) {
++				d++;
++				continue;
++			}
++			stage->ops[kept++] = stage->ops[i];
++		}
++		stage->count = kept;
++	}
++}
++
+ static bool grow(Xsc *x, void *items, size_t *capacity, size_t needed, size_t item_bytes)
+ {
+ 	while (*capacity < needed) {
+@@ -762,6 +783,11 @@ static bool common_subexpressions(Optimizer *o, bool *changed)
+ 		return false;
+ 	o->moved_capacity = capacity;
+ 	memset(o->moved, 0, (size_t)o->key_count / 4);
++	size_t doomed_capacity = o->doomed_capacity;
++	if (!grow(o->x, &o->doomed, &doomed_capacity, o->count + 1, sizeof *o->doomed))
++		return false;
++	o->doomed_capacity = doomed_capacity;
++	size_t doomed_count = 0;
+ 	for (size_t j = 0; j < o->count; j++) {
+ 		XscOp *const b = o->ops[j];
+ 		const bool move = is_move(b);
+@@ -784,19 +810,24 @@ static bool common_subexpressions(Optimizer *o, bool *changed)
+ 			if (!kept)
+ 				continue;
+ 			*changed = true;
++			// The scan goes on rather than starting over (botw360): neither rewrite changes which keys an op writes, so
++			// the flow stands, and the next round sees the program as rewritten. A repeat into a's own register is
++			// removed at the end, a's write holding the value for its readers meanwhile; another becomes a move.
+ 			if (a->alu.vector_dest == b->alu.vector_dest) {
+-				XscOp *doomed = b;
+-				remove_ops(o, &doomed, 1);
+-				return true;
++				o->doomed[doomed_count++] = b;
++				break;
+ 			}
+ 			const Source move = { .temp = true, .reg = a->alu.vector_dest, .components = { 0, 1, 2, 3 } };
+ 			b->alu.vector_opcode = XSC_VECTOR_MAX;
+ 			b->alu.vector_clamp = false;
+ 			set_source(b, 1, &move);
+ 			set_source(b, 2, &move);
+-			return true;
++			o->moved[b->alu.vector_dest] = 1;
++			break;
+ 		}
+ 	}
++	if (doomed_count)
++		remove_in_order(o, o->doomed, doomed_count);
+ 	return true;
+ }
+ 

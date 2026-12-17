@@ -57,13 +57,24 @@ compiled from `work/generated-console/cold` (about 600 MB of C++), so it is the 
 `BOTW360_CMAKE_ARGS=-DBOTW360_CODEPAK=OFF` leaves it out, for a quicker check of `default.xex` alone. `tools/build.sh
 xsdk --runtime-only` builds the runtime alone, as a check of the console platform layer.
 
-## 5. On the console
+## 5. The shader cache
 
-Run `360convert.cmd` for the drive's `botw360` folder, then
+The console compiles a shader it does not find in its cache, which for BotW's larger shaders takes minutes, so the
+cache is made on the PC:
 
-    python -I tools\xsdk\stage.py <the botw360 folder> \\wsl$\<distro>\opt\botw360-xsdk\build-xsdk-generated-console
+1. A test-host run with the renderer and `BOTW360_SPIRV_DUMP=1` saves every shader it meets as SPIR-V in
+   `<user>/spirv` (docs/ARCHITECTURE.md, "The test host"). The further the route goes, the more shaders it holds.
+2. `tools/shaders/build_v4x_precompile.sh` builds `v4x_precompile` against the PC build of the same xsc sources the
+   console has.
+3. `v4x_precompile <spirv folder> /opt/botw360-xsdk/shader-cache --threads 6` compiles them (about 6 minutes for 600
+   shaders). A second run compiles only the new ones and skips those listed in `refused.txt`.
 
-puts `default.xex` beside `data/` and `user/` and `code.pak` in `data/`, and checks that every name fits the
-console's drive (FATX: 42 characters; 360convert stores the game's longer names shortened and lists them in
-`data/longnames.txt`). Start `default.xex`.
+## 6. On the console
+
+Run `360convert.cmd` for the drive's `botw360` folder (it packs the game into `data/game.*`), then
+
+    python -I tools\xsdk\stage.py <the botw360 folder> \\wsl$\<distro>\opt\botw360-xsdk\build-xsdk-generated-console --shaders \\wsl$\<distro>\opt\botw360-xsdk\shader-cache
+
+puts `default.xex` beside `data/` and `user/`, `code.pak` in `data/` and the shader cache in `user/shaders`, and
+checks the packs and that every name fits the console's drive (FATX: 42 characters). Start `default.xex`.
 `default.log` beside it, and the status screen, show how far it got.

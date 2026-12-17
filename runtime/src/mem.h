@@ -5,13 +5,18 @@
 //   0x0A000000 locked cache (3 x 256 KB)
 //   0x0B000000 MEM1 (32 MB)
 //   0x0D000000 foreground bucket (40 MB)
-//   0x10000000 MEM2: the RPX's data, then the game's heaps, mem2_size() bytes
-//   the overlay arena: 0xA0000000 (448 MB) on the test host, 0x2BF00000 (64 MB) on the console: see kOverlay
-// Host placement (docs/ARCHITECTURE.md, "Guest memory map"):
-//   - Linux test host: one 4 GB mmap at g_mem; only the window is accessible; pages appear on first touch;
-//   - Xbox 360: host = guest, so the window must end below 0x2FFF0000, where the title's 4 KB-page address space
-//     ends (MEM2 at most 0x1FFF0000 bytes); below 0x08000000 stays free for xsdk's heap. Reserved at boot,
-//     committed on first touch.
+//   0x10000000 MEM2: the RPX's data, then (layout A) the game's heaps, mem2_size() bytes
+// and two more ranges, placed by the layout (docs/ARCHITECTURE.md, "Guest memory map"):
+//   A, the test host's default: MEM2 is the Wii U's 1 GB from 0x10000000 and the overlay arena is at 0xA0000000
+//     (448 MB), where the game makes its heap with its own constants (lis 0xA000 / 0x1C00 in f_030aa580);
+//   B, the console (BOTW360_LAYOUT=B tries it on the test host): the title's 4 KB-page address space ends at
+//     0x2FFF0000, so MEM2 there is the RPX's data alone (kMem2LoSize), the overlay arena follows it, and MEM2's
+//     default heap, where the game makes its root heap, is in the 64 KB-page space from 0x40000000 (heap_base()).
+//     The recompiler puts runtime values in the overlay's two instructions (imm.h), and the resource heaps start
+//     smaller to fit (imm.cpp).
+// Host placement:
+//   - Linux test host: one 4 GB mmap at g_mem; only these ranges are accessible; pages appear on first touch;
+//   - Xbox 360: host = guest; the ranges are reserved at boot and committed on first touch (plat_xsdk.cpp).
 // Derived from BotW-Native's mem.h (MIT, see THIRD_PARTY.md).
 #pragma once
 #include <stddef.h>
@@ -31,14 +36,17 @@ constexpr uint32_t kLockedCache = 0x0A000000, kLockedCacheSize = 0x000C0000;
 constexpr uint32_t kMem1 = 0x0B000000, kMem1Size = 0x02000000;
 constexpr uint32_t kFgBucket = 0x0D000000, kFgBucketSize = 0x02800000;
 constexpr uint32_t kMem2 = 0x10000000;
-// The overlay arena: the game builds a heap there with its own constants (lis 0xA000 / 0x1C00 in f_030aa580), not
-// with what OSEnableOverlayArena reports. The test host maps it where the game expects it (448 MB at 0xA0000000);
-// the console can't (its 0xA0000000 is the kernel's), so the recompiler puts the macros in those two instructions and
-// the console has 64 MB right after its MEM2 (ppc.h PPC_OVERLAY_*). The game touched 4.8 MB of it at boot.
-constexpr uint32_t kOverlay = PPC_OVERLAY_BASE, kOverlaySize = PPC_OVERLAY_SIZE;
-// MEM2's size: the Wii U's 1 GB on the test host (BOTW360_MEM2_MB to try others), less on the console,
-// where it has to share the title's address space and 512 MB of memory (plat::mem2_size).
+constexpr uint32_t kMem2LoSize = 0x00700000;  // layout B: MEM2 at 0x10000000 (v208's RPX data ends at 0x105E0000)
+constexpr uint32_t kOverlaySize = 0x1C000000;   // the overlay arena's 448 MB, on every layout
+// MEM2 from kMem2: the Wii U's 1 GB in layout A (BOTW360_MEM2_MB to try less), kMem2LoSize in layout B.
 uint32_t mem2_size();
+bool layout_b();
+uint32_t overlay_base();
+inline uint32_t overlay_size() { return kOverlaySize; }
+// Layout B: MEM2's default heap, in its own range (what OSGetMemBound(MEM2) reports there). Layout A has it in MEM2,
+// after the RPX's data (os::mem2_bound_start).
+uint32_t heap_base();
+uint32_t heap_size();
 
 void init();
 // Make [addr, addr+bytes) usable by a host OS or C library call (file reads into guest memory).

@@ -1,5 +1,6 @@
 // Vendored from Cemu (src/Cafe/OS/libs/gx2/GX2_Texture.cpp), MPL-2.0. Texture/sampler register setup; packets are
 // identical to Cemu. Exports registered with CAFE_EXPORT instead of cafeExportRegister (GX2TextureInit dropped).
+#include "../gpu_pages.h"
 #include <algorithm>
 #include <cmath>
 
@@ -17,6 +18,8 @@ namespace GX2
 
 	void GX2InitTextureRegs(GX2Texture* texture)
 	{
+		gpu_pages::mark(2, texture->surface.imagePtr, texture->surface.imageSize);
+		gpu_pages::mark(2, texture->surface.mipPtr, texture->surface.mipSize);
 		uint32 _regs[5] = { 0 };
 
 		// some values may not be zero
@@ -187,12 +190,16 @@ namespace GX2
 
 	void GX2SetPixelTexture(GX2Texture* tex, uint32 texUnit)
 	{
+		gpu_pages::mark(2, tex->surface.imagePtr, tex->surface.imageSize);
+		gpu_pages::mark(2, tex->surface.mipPtr, tex->surface.mipSize);
 		cemu_assert_debug(texUnit < Latte::GPU_LIMITS::NUM_TEXTURES_PER_STAGE);
 		_GX2SetTexture(tex, Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS, texUnit);
 	}
 
 	void GX2SetVertexTexture(GX2Texture* tex, uint32 texUnit)
 	{
+		gpu_pages::mark(2, tex->surface.imagePtr, tex->surface.imageSize);
+		gpu_pages::mark(2, tex->surface.mipPtr, tex->surface.mipSize);
 		cemu_assert_debug(texUnit < Latte::GPU_LIMITS::NUM_TEXTURES_PER_STAGE);
 		_GX2SetTexture(tex, Latte::REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS, texUnit);
 	}

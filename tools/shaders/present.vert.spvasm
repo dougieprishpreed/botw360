@@ -1,0 +1,27 @@
+; The console's present pass, vertex stage: one triangle over the screen, position at location 0 and the TV image's
+; coordinates at location 2 (vulkan4xenon's texcoord inputs start there).
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %in_pos %in_uv %out_uv %out_pos
+               OpDecorate %in_pos Location 0
+               OpDecorate %in_uv Location 2
+               OpDecorate %out_uv Location 0
+               OpDecorate %out_pos BuiltIn Position
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+         %v4 = OpTypeVector %float 4
+      %p_in = OpTypePointer Input %v4
+     %p_out = OpTypePointer Output %v4
+     %in_pos = OpVariable %p_in Input
+      %in_uv = OpVariable %p_in Input
+     %out_uv = OpVariable %p_out Output
+    %out_pos = OpVariable %p_out Output
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+          %a = OpLoad %v4 %in_pos
+               OpStore %out_pos %a
+          %b = OpLoad %v4 %in_uv
+               OpStore %out_uv %b
+               OpReturn
+               OpFunctionEnd
