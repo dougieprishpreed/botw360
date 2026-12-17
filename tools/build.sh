@@ -29,11 +29,21 @@ SUFFIX=""
 EXTRA="${BOTW360_CMAKE_ARGS:-}"  # e.g. -DBOTW360_CODEPAK=OFF
 mkdir -p "$WORK/src" "$WORK/$GEN"
 
-rsync -a --delete --exclude /game --exclude /work --exclude /deps --exclude /out --exclude '/build*' --exclude /.git \
+# Each file rsync copies is stamped with the time of the copy: rsync -a keeps the source's edit time, and a file
+# edited while an earlier build was compiling from the old snapshot would otherwise look older than its object.
+# The stamps go on after rsync has finished: it sets each file's time after naming it.
+snapshot() {
+  local dst="${@: -1}" list
+  list=$(rsync -a --delete --out-format='%n' "$@")
+  while IFS= read -r f; do
+    if [ -n "$f" ] && [ -f "$dst$f" ]; then touch "$dst$f"; fi
+  done <<< "$list"
+}
+snapshot --exclude /game --exclude /work --exclude /deps --exclude /out --exclude '/build*' --exclude /.git \
   "$SRC_WIN/" "$WORK/src/"
 if [ "$RUNTIME_ONLY" = OFF ]; then
   [ -f "$SRC_WIN/work/$GEN/table.cpp" ] || { echo "run tools/recompile.py first (work/$GEN)"; exit 1; }
-  rsync -a --delete "$SRC_WIN/work/$GEN/" "$WORK/$GEN/"
+  snapshot "$SRC_WIN/work/$GEN/" "$WORK/$GEN/"
 fi
 
 # third-party sources the build compiles (not stored in the repo)

@@ -15,6 +15,26 @@ Read this first. docs/ARCHITECTURE.md explains the design; docs/BUILDING.md has 
 - Not on hardware yet: the code cache (`code.pak`), the audio thread, the demand-commit fault handler under this
   game's load, and the FATX name mapping.
 
+## The staged candidate (2026-12-17)
+
+`out/stage/botw360` (14.43 GB, 53,809 files) is the folder to copy to the USB drive's root as `botw360`:
+
+- `default.xex`: 45 MB.
+- `data/`: the merged game, update v208 and DLC, made by 360convert, plus `code.pak` (267 MB) and
+  `longnames.txt`.
+- `user/`: saves and logs.
+
+Checks run on it:
+
+- stage.py: every name fits FATX and no file reaches 4 GB.
+- The test host boots from its `data/` exactly as from `work/game` (run12-staged).
+- fs.cpp's own mapping code, compiled with a driver, finds all 2,075 long-named files and maps each name back.
+- One packed module was relocated at a trial address and disassembled. Its islands land on their main-image
+  symbols.
+
+code.pak was made against this default.xex: a pack from another build is refused (`[code] ... belongs to another
+build`).
+
 ## What a console boot test should show
 
 The status screen's log lines, then the same lines as the test host's runtime.log:

@@ -117,6 +117,15 @@ locals-mode rate (18.4 bytes of console code per PowerPC instruction). So the co
    loads, and a module can be dropped by clearing its hash entries (eviction: not in version 1, which stops with a
    report when the pool is full).
 
+The first console build of this kind (2026-12-17, resident set from that three-minute run):
+- `default.xex`: a 47 MB file. Its image is 82.7 MB once the 32 MB pool is counted, so it ends at 0x872B0000,
+  73 MB under the limit.
+- `code.pak`: 180,078 functions in 1,115 modules, 242.5 MB in all. The largest module is 1.8 MB and the median
+  116 KB, so the pool holds about 150 average modules before it fills.
+
+The pool is part of the image, and the console commits all of it at start, so a larger pool takes memory from the
+guest.
+
 A module costs one drive read the first time any of its functions runs. The first of those reads in a new area
 of the game is a stall: the coverage runs that choose the resident set should cover the paths players take.
 
