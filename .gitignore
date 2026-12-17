@@ -1,0 +1,19 @@
+# Game data, keys, dumps and anything derived from them: never committed
+game/
+work/
+deps/
+generated/
+out/
+build*/
+*.rpx
+*.rpl
+*.wux
+*.wud
+*.key
+*.xex
+*.elf
+*.map
+__pycache__/
+*.pyc
+*.pak
+cover*.bin
