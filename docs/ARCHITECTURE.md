@@ -66,7 +66,14 @@ The game touches over 1 GB of guest memory by the time it is in the open world (
   - Test host: the bytes go into a mapping of their own, which `mremap` moves into place in one step.
   - Console: the chunk is committed and filled with the other threads stopped.
 - Kernel I/O into guest memory (file reads, xSDK's file buffers) takes a lease on the chunks it writes, so they are
-  resident and stay so while the kernel uses them.
+  resident and stay so while the kernel uses them. A lease lasts 2 s plus the transfer at 8 MB/s. Guest file reads go
+  in 4 MB pieces (`fs.cpp read_guest_pieces`), each brought in just before it is read, so a big file (TitleBG.pack is
+  77 MB) never commits and pins all of its memory at once.
+- A thread about to commit a chunk while memory is below the floor (console: free memory under half the reserve,
+  `BOTW360_PAGER_FLOOR_MB`; test host: a quarter over the budget) takes chunks out itself first (`reclaim`), with
+  the same stop of the world. A commit that fails is retried after a forced reclaim before the fault is reported. A
+  burst of commits, such as a big file read, would otherwise outrun the pager thread's 20 ms rounds. One evictor runs
+  at a time, since the staging slots are shared.
 - Stopping the threads:
   - Test host: SIGUSR1 parks each registered thread in its handler.
   - Console: NtSuspendThread on each registered thread. A suspension is an APC: it takes hold as the thread next
@@ -74,10 +81,18 @@ The game touches over 1 GB of guest memory by the time it is in the open world (
     first, so no stopped thread holds a lock the pager's own kernel calls need. To know the suspensions took hold, a
     spinner thread at the top priority on each other hardware thread runs once. Whatever ran there is switched out,
     and it meets its suspension before it runs title code again.
+  - A stop takes a few milliseconds. A watch thread that is never stopped (`stop_watch`) resumes the threads of a stop
+    that has gone on for a second, so a stopper waiting on something a stopped thread holds gets it back. Each one is
+    logged (`a stop of the world went on for N ms`) and counted on the status screen as "broken".
+    The copies of such a stop may be off: evict's compare keeps the chunk, but a fill another thread saw half done
+    isn't caught.
 - Test switches: `BOTW360_PAGER_VERIFY=1` checksums every chunk that goes out and checks it when it comes back;
   `BOTW360_PAGER_WATCH=<hex address>` logs each state change of the chunk holding that word.
 - The console's budget is its free memory less `BOTW360_PAGER_RESERVE_MB` (64). The test host's pager is off unless
   `BOTW360_PAGER_MB` sets a budget.
+- The console's status screen shows the pager's state, the stops, the locks, file reads in flight and a pulse per
+  hardware thread on three lines above the log (`plat_xsdk.cpp state_lines`), so a photo of a stalled boot says what
+  stalled. The log goes to the drive from a thread of its own and is flushed every 2 s while lines come.
 - Measured on the test host, layout B, a 280 MB budget: the 330 s route reaches the open world and saves, as without
   the pager. Late in the route 279 MB stay resident, with 47 MB in the ring and about 600 MB in the swap file. About
   500 chunks a second come back, most from probation; ring and swap restores take 100-180 us each.

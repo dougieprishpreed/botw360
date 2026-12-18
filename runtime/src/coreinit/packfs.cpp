@@ -25,7 +25,7 @@
 namespace packfs {
 namespace {
 constexpr size_t kHeader = 32, kEntry = 16;
-constexpr size_t kReadPiece = 16u << 20;  // a read of more is made in pieces of this
+constexpr size_t kReadPiece = 4u << 20;  // a read of more is made in pieces of this (the drive's other users get turns)
 
 std::string g_root;          // the game folder, '/'-separated
 std::vector<uint8_t> g_idx;  // the index file

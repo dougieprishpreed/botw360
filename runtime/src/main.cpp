@@ -101,6 +101,8 @@ int botw360_main(int argc, char** argv) {
     }
     os::init();
     uint32_t argv_g = os::build_argv("U-King.rpx");
+    // what the console has left for guest memory, the GPU and the pager's ring once the runtime and the loader are in
+    LOG("memory: %llu MB free after the loader", (unsigned long long)(plat::host_free_bytes() >> 20));
     threads::start_main(loader::main_module().entry, 1, argv_g, loader::main_module().stack_size);
     os::host_main_loop();  // returns when the game exits or the time limit is reached
     plat::log_flush();

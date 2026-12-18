@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "../../src/input/input.h"
+#include "../../src/io_counters.h"
 #include "../../src/mem.h"
 #include "../../src/pager.h"
 #include "../../src/switches.h"
@@ -39,6 +40,7 @@ extern "C" const uint32_t xsdk_heap_reserve_limit = 0x07700000u;  // ends 0x07F1
 extern "C" const uint32_t xsdk_heap_large_pages = 0;
 
 namespace {
+void tail_put(const char* line);  // the status screen's tail, with no lock (below)
 constexpr uint32_t kLow = mem::kWindow;  // runtime area, locked cache, MEM1, foreground bucket
 constexpr uint32_t kLowSize = mem::kMem2 - mem::kWindow;
 // MEM2 (the RPX's data) and the overlay arena after it; the title's 4 KB-page address space ends at 0x2FFF0000.
@@ -148,13 +150,19 @@ int32_t fault_handler(uint32_t first, uint32_t, uint32_t, uint32_t) {
     }
     if (!is_fault_code(code) || !in_title_code(iar)) return kContinueSearch;
     if (__atomic_exchange_n(&s_in_fault, 1, __ATOMIC_ACQUIRE)) return kContinueSearch;
-    xsdk_log_write("[fault] code %08X at %08X lr %08X on hardware thread %u; %s %08X (%u demand commits, %u failed)",
-                   (unsigned)code, (unsigned)iar, (unsigned)lr, (unsigned)xsdk_thread_hardware_thread(),
-                   code == 0xC0000005u ? (p0 ? "write to" : "read of") : "parameter", (unsigned)(nparams > 1 ? p1 : p0),
-                   (unsigned)s_demand_commits, (unsigned)s_commit_failures);
-    xsdk_log_write("[fault] r1 %08X r3 %08X r4 %08X r5 %08X r30 %08X r31 %08X", (unsigned)gpr(ctx, 1),
-                   (unsigned)gpr(ctx, 3), (unsigned)gpr(ctx, 4), (unsigned)gpr(ctx, 5), (unsigned)gpr(ctx, 30),
-                   (unsigned)gpr(ctx, 31));
+    // integers only: a float in snprintf would allocate (newlib's dtoa), and this thread may hold the heap's lock
+    char line[200];
+    snprintf(line, sizeof line, "[fault] code %08X at %08X lr %08X on hardware thread %u; %s %08X (%u demand commits, %u failed)",
+             (unsigned)code, (unsigned)iar, (unsigned)lr, (unsigned)xsdk_thread_hardware_thread(),
+             code == 0xC0000005u ? (p0 ? "write to" : "read of") : "parameter", (unsigned)(nparams > 1 ? p1 : p0),
+             (unsigned)s_demand_commits, (unsigned)s_commit_failures);
+    xsdk_log_write("%s", line);
+    tail_put(line);
+    snprintf(line, sizeof line, "[fault] r1 %08X r3 %08X r4 %08X r5 %08X r30 %08X r31 %08X", (unsigned)gpr(ctx, 1),
+             (unsigned)gpr(ctx, 3), (unsigned)gpr(ctx, 4), (unsigned)gpr(ctx, 5), (unsigned)gpr(ctx, 30),
+             (unsigned)gpr(ctx, 31));
+    xsdk_log_write("%s", line);
+    tail_put(line);
     // the host back chain: xsdk's 32-bit frames keep it at 0 and the return address at 4
     uint32_t frame = gpr(ctx, 1);
     for (unsigned i = 0; i < 16 && frame >= 0x00070000u && frame < 0x7FFF0000u && !(frame & 3); i++) {
@@ -164,7 +172,9 @@ int32_t fault_handler(uint32_t first, uint32_t, uint32_t, uint32_t) {
         frame = next;
     }
     xsdk_log_write("[fault] ending the title");
-    xsdk_log_flush();
+    tail_put("[fault] ending the title");
+    // the log writer may be inside a slow write to the drive: wait for it a while, not for ever
+    for (int i = 0; i < 100 && !xsdk_log_try_flush(); i++) (void)xsdk_thread_sleep(20);
     XamLoaderTerminateTitle();
     return kContinueSearch;
 }
@@ -279,6 +289,8 @@ uint32_t spinner(void* v) {
     return 0;
 }
 
+uint32_t stop_watch(void*);
+
 void spinners_start() {
     for (uint32_t hw = 0; hw < XSDK_HARDWARE_THREADS; hw++)
         if (!NT_SUCCESS(NtCreateEvent(&s_spin_ev[hw], nullptr, SYNCHRONIZATION_EVENT, 0))) return;
@@ -288,6 +300,11 @@ void spinners_start() {
         (void)xsdk_thread_set_priority(h, XSDK_PRIORITY_MAX, nullptr);
     }
     s_spin_up = true;
+    HANDLE w = 0;
+    if (NT_SUCCESS(xsdk_thread_create_on(&w, 16 * 1024, stop_watch, nullptr, 5))) {
+        (void)xsdk_thread_set_priority(w, XSDK_PRIORITY_MAX, nullptr);
+        NtClose(w);
+    }
 }
 
 // Every other hardware thread has switched to its spinner once.
@@ -320,6 +337,9 @@ volatile uint32_t s_th_used[kMaxThreads];
 volatile uint32_t s_th_lock;
 pthread_key_t s_th_key;
 bool s_resumed[kMaxThreads];
+// the status screen's view of the stops: when the one under way began (0: none), how many, the longest (ms), how many
+// the watch ended (stop_watch)
+volatile uint32_t s_stop_since, s_stops, s_stop_max, s_stop_breaks;
 
 void th_lock() {
     while (__atomic_exchange_n(&s_th_lock, 1u, __ATOMIC_ACQUIRE)) (void)xsdk_thread_sleep(0);
@@ -363,11 +383,19 @@ void thread_attach() {
 
 void world_stop() {
     th_lock();
+    s_stop_since = io_counters::now_ms() | 1u;
+    // BOTW360_PAGER_NOSTOP=1 (test, Xenia only): no suspensions. Xenia suspends a thread at once, inside its own kernel
+    // calls too, so a stop there can hang on a lock a stopped thread holds; the console's suspension is an APC that
+    // waits for the kernel call to end. Xenia's read-only pages do fault writes, which keeps a chunk being copied
+    // right; the console's don't, so it needs the stop.
+    static const bool nostop = switches::on("BOTW360_PAGER_NOSTOP");
+    if (nostop) return;
     const pthread_t self = pthread_self();
     for (int i = 0; i < kMaxThreads; i++) {
         uint32_t prev = 0;
-        s_resumed[i] = s_th_used[i] && s_suspend && s_resume && !pthread_equal(s_pt[i], self) &&
-                       NT_SUCCESS(s_suspend(s_th[i], &prev));
+        const bool stopped = s_th_used[i] && s_suspend && s_resume && !pthread_equal(s_pt[i], self) &&
+                             NT_SUCCESS(s_suspend(s_th[i], &prev));
+        __atomic_store_n(&s_resumed[i], stopped, __ATOMIC_RELEASE);
     }
     spinners_sweep();
 }
@@ -377,11 +405,43 @@ uint32_t world_stop_late() { return s_spin_late; }
 void world_start() {
     for (int i = 0; i < kMaxThreads; i++) {
         uint32_t prev = 0;
-        if (s_resumed[i]) (void)s_resume(s_th[i], &prev);
-        s_resumed[i] = false;
+        if (__atomic_exchange_n(&s_resumed[i], false, __ATOMIC_ACQ_REL)) (void)s_resume(s_th[i], &prev);
     }
+    const uint32_t took = io_counters::now_ms() - s_stop_since;
+    if (took > s_stop_max) s_stop_max = took;
+    s_stops = s_stops + 1;
+    s_stop_since = 0;
     th_unlock();
 }
+
+// A stop is a few milliseconds (32 chunks copied, or one filled). One that goes on for a second is waiting on
+// something a stopped thread holds: this thread, never stopped itself, resumes them, so that the stopper gets it back
+// and the title goes on. The copies of that stop may be off: evict compares what it copied and keeps such a chunk; a
+// fill another thread saw half done is the one thing it can't catch. Each one is logged and counted on the status
+// screen ("broken").
+namespace {
+constexpr uint32_t kStopBreakMs = 1000;
+uint32_t stop_watch(void*) {
+    for (;;) {
+        (void)xsdk_thread_sleep(100);
+        const uint32_t since = s_stop_since;
+        if (!since || io_counters::now_ms() - since < kStopBreakMs) continue;
+        uint32_t n = 0;
+        for (int i = 0; i < kMaxThreads; i++) {
+            uint32_t prev = 0;
+            if (__atomic_exchange_n(&s_resumed[i], false, __ATOMIC_ACQ_REL)) {
+                (void)s_resume(s_th[i], &prev);
+                n++;
+            }
+        }
+        if (!n) continue;
+        s_stop_breaks = s_stop_breaks + 1;
+        xsdk_log_write("[pager] a stop of the world went on for %u ms: its %u threads were resumed (%u so far)",
+                       (unsigned)(io_counters::now_ms() - since), (unsigned)n, (unsigned)s_stop_breaks);
+    }
+    return 0;
+}
+}  // namespace
 
 // The swap file, by the kernel's own calls: no xsdk lock is taken in a fault (a thread may fault holding one).
 namespace {
@@ -600,14 +660,53 @@ void pad_rumble(bool on) {
 // ---- the status screen ----------------------------------------------------------------------------------------------
 // Until the game draws, the title shows its log's last lines at 720p, about 20 frames a second: the console needs frames
 // presented for the Guide to open, and the screen says how far boot got without the USB stick. The renderer takes the
-// GPU and the display over at its first frame (plat::display_release). The same thread pumps the log's ring to the
-// drive (xsdk patch 0008) all along.
+// GPU and the display over at its first frame (plat::display_release).
+// Three lines above the log say what the title is doing right now, read with no lock: time, free memory, the pager, the
+// stops of the world, the locks, file reads in flight, the log writer, and how long ago a normal-priority thread last
+// ran on each hardware thread. A photo of a stalled screen tells a deadlock, a read stuck on the drive, memory running
+// out and a whole-console stop (the screen itself stops) apart.
+// The log's ring goes to the drive from a thread of its own (log_writer), flushed every 2 s while lines come and every
+// 10 s anyway: the drive's cache would otherwise lose the last seconds of lines when a frozen console is switched off.
 namespace {
 constexpr int kTailLines = 30, kTailChars = 124;
 char s_tail[kTailLines][kTailChars];
 volatile uint32_t s_tail_next;
 // 0 the status screen shows, 1 the renderer asks for the display, 2 given up, 3 asked back
 volatile uint32_t s_display_state;
+volatile uint32_t s_pump_since;                      // the log writer's current write began (ms; 0: idle)
+volatile uint32_t s_pulse_ms[XSDK_HARDWARE_THREADS];  // each hardware thread's pulse thread last ran (ms)
+
+void tail_put(const char* line) {
+    const uint32_t k = __atomic_fetch_add(&s_tail_next, 1, __ATOMIC_RELAXED);
+    strncpy(s_tail[k % kTailLines], line, kTailChars - 1);
+    s_tail[k % kTailLines][kTailChars - 1] = 0;
+}
+
+uint32_t pulse_thread(void* v) {
+    const uint32_t hw = (uint32_t)(uintptr_t)v;
+    for (;;) {
+        s_pulse_ms[hw] = io_counters::now_ms();
+        (void)xsdk_thread_sleep(100);
+    }
+    return 0;
+}
+
+uint32_t log_writer(void*) {
+    uint32_t last_flush = io_counters::now_ms(), lines_flushed = 0;
+    for (;;) {
+        s_pump_since = io_counters::now_ms() | 1u;
+        xsdk_log_pump();
+        const uint32_t now = io_counters::now_ms(), lines = s_tail_next;
+        if ((lines != lines_flushed && now - last_flush >= 2000) || now - last_flush >= 10000) {
+            (void)xsdk_log_try_flush();
+            last_flush = now;
+            lines_flushed = lines;
+        }
+        s_pump_since = 0;
+        (void)xsdk_thread_sleep(50);
+    }
+    return 0;
+}
 
 NTSTATUS status_open(uint32_t& w, uint32_t& h) {
     NTSTATUS st = xsdk_gpu_open();
@@ -617,12 +716,68 @@ NTSTATUS status_open(uint32_t& w, uint32_t& h) {
     return st;
 }
 
+// tenths of a second, as "12.3"
+struct Tenths {
+    char s[16];
+    explicit Tenths(uint32_t ms) { snprintf(s, sizeof s, "%u.%u", (unsigned)(ms / 1000), (unsigned)(ms % 1000 / 100)); }
+};
+
+// The three state lines, each within the screen's 124 columns. Integers only: a float in snprintf allocates (newlib's
+// dtoa), and a stuck thread may hold the heap's lock.
+constexpr int kStateLines = 3;
+void state_lines(char (*out)[kTailChars * 2], uint32_t now, uint32_t start, uint32_t line_at) {
+    constexpr size_t n = kTailChars * 2;
+    static uint32_t log_owner = 0, log_owner_since = 0;
+    const uint32_t owner = xsdk_log_lock_owner();
+    if (owner != log_owner) {
+        log_owner = owner;
+        log_owner_since = now;
+    }
+    pager::Snapshot p{};
+    pager::snapshot(&p);
+    const uint32_t stop = plat::s_stop_since, pump = s_pump_since;
+    snprintf(out[0], n, "%s s | last line %s s ago | free %u MB | pager %u MB (probation %u) ring %u swap %u",
+             Tenths(now - start).s, Tenths(now - line_at).s, (unsigned)(plat::host_free_bytes() >> 20), p.resident_mb,
+             p.probation_mb, p.ring_mb, p.swap_mb);
+    snprintf(out[1], n, "stop %s (%u, longest %u ms, late %u, broken %u) | out %u back %u, reclaims %u (%u empty), lock %s, evict %s",
+             stop ? Tenths(now - stop).s : "-", (unsigned)plat::s_stops, (unsigned)plat::s_stop_max,
+             (unsigned)plat::world_stop_late(), (unsigned)plat::s_stop_breaks, p.out, p.back, p.reclaims,
+             p.reclaim_fails, p.locked ? "held" : "free", p.evicting ? "yes" : "no");
+    char hw[80];
+    int k = 0;
+    for (int i = 0; i < XSDK_HARDWARE_THREADS; i++)
+        k += snprintf(hw + k, sizeof hw - k, " %s", Tenths(now - s_pulse_ms[i]).s);
+    snprintf(out[2], n, "log lock %s, write %s | reads %u in flight (latest %s s ago), %u done | hw thread ages%s",
+             owner ? Tenths(now - log_owner_since).s : "no", pump ? Tenths(now - pump).s : "-",
+             (unsigned)io_counters::reads_in_flight.load(), Tenths(now - io_counters::read_started_ms.load()).s,
+             (unsigned)io_counters::reads_done.load(), hw);
+}
+
 uint32_t status_thread(void*) {
     xsdk_log_write("[status] log %s", xsdk_log_path() ? xsdk_log_path() : "(none)");
+    for (uint32_t hw = 0; hw < XSDK_HARDWARE_THREADS; hw++) {
+        HANDLE h = 0;
+        s_pulse_ms[hw] = io_counters::now_ms();
+        if (NT_SUCCESS(xsdk_thread_create_on(&h, 16u << 10, pulse_thread, (void*)(uintptr_t)hw, hw))) NtClose(h);
+    }
     uint32_t w = 0, h = 0;
     NTSTATUS st = status_open(w, h);
+    const uint32_t start = io_counters::now_ms();
+    uint32_t seen_lines = s_tail_next, line_at = start, logged_at = 0;
     for (uint32_t frame = 0;; frame++) {
-        xsdk_log_pump();
+        const uint32_t now = io_counters::now_ms();
+        if (s_tail_next != seen_lines) {
+            seen_lines = s_tail_next;
+            line_at = now;
+        }
+        // nothing logged for 8 s: the state lines go into the log too, every 5 s, when its lock is free (a thread
+        // stuck holding it would stop this one too)
+        if (now - line_at >= 8000 && now - logged_at >= 5000 && !xsdk_log_lock_owner()) {
+            char st_lines[kStateLines][kTailChars * 2];
+            state_lines(st_lines, now, start, line_at);
+            for (int i = 0; i < kStateLines; i++) xsdk_log_write("[status] stalled: %s", st_lines[i]);
+            logged_at = now;
+        }
         const uint32_t ask = __atomic_load_n(&s_display_state, __ATOMIC_ACQUIRE);
         if (ask == 1) {
             if (NT_SUCCESS(st)) {
@@ -646,10 +801,17 @@ uint32_t status_thread(void*) {
         xsdk_gpu_set_target(w, h);
         xsdk_text_draw(40, 24, 2, 0xFFE8D9A8, "botw360");
         xsdk_text_draw(200, 34, 1, 0xFF9AA4B0, "loading - the log is beside default.xex");
+        char st_lines[kStateLines][kTailChars * 2];
+        state_lines(st_lines, now, start, line_at);
+        for (int i = 0; i < kStateLines; i++) {
+            st_lines[i][kTailChars - 1] = 0;
+            xsdk_text_draw(40, 62 + 21 * i, 1, 0xFF80C8FFu, st_lines[i]);
+        }
+        constexpr int kShown = kTailLines - 5;
         const uint32_t next = s_tail_next;
-        int y = 80;
-        for (int i = 0; i < kTailLines - 2; i++) {
-            const uint32_t k = next - (uint32_t)(kTailLines - 2) + (uint32_t)i;
+        int y = 137;
+        for (int i = 0; i < kShown; i++) {
+            const uint32_t k = next - (uint32_t)kShown + (uint32_t)i;
             if ((int32_t)k < 0) continue;
             char line[kTailChars];
             memcpy(line, s_tail[k % kTailLines], kTailChars);
@@ -675,9 +837,7 @@ void display_reclaim() { __atomic_store_n(&s_display_state, 3, __ATOMIC_RELEASE)
 
 void log_line(const char* line) {
     xsdk_log_write("%s", line);
-    const uint32_t k = __atomic_fetch_add(&s_tail_next, 1, __ATOMIC_RELAXED);
-    strncpy(s_tail[k % kTailLines], line, kTailChars - 1);
-    s_tail[k % kTailLines][kTailChars - 1] = 0;
+    tail_put(line);
 }
 }  // namespace plat
 
@@ -686,7 +846,8 @@ int botw360_main(int argc, char** argv);
 int main(int argc, char** argv) {
     // log lines through a ring in memory, so a thread that logs never waits on the USB drive (xsdk-logging-costs)
     (void)xsdk_log_ring_start(1u << 20);
-    HANDLE status = 0;
+    HANDLE status = 0, writer = 0;
+    if (NT_SUCCESS(xsdk_thread_create_on(&writer, 64u << 10, log_writer, nullptr, 3))) NtClose(writer);
     if (NT_SUCCESS(xsdk_thread_create_on(&status, 256u << 10, status_thread, nullptr, 3))) NtClose(status);
     const int r = botw360_main(argc, argv);
     plat::log_line(r == 0 ? "botw360: the game returned; leave through the Guide"

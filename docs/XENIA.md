@@ -36,6 +36,15 @@ its own (`desk_launch.ps1`): no window shows and nothing takes the keyboard. `xe
 
 At the end it prints how far the run got on the host's route (`route_progress.py`).
 
+Paging in Xenia needs `BOTW360_PAGER_NOSTOP=1`. Xenia suspends a guest thread at once, even inside one of its kernel
+calls. Its memory calls and its object table (NtResumeThread too) share one process-wide lock
+(`xe::global_critical_region`), so a thread stopped while holding that lock freezes the stopper and the stop watch.
+The console's suspension waits for the kernel call to end. Without the stop, Xenia's read-only pages still fault on
+writes, so the copies stay right there. `BOTW360_PAGER_RESERVE_MB=430` makes the pager start paging out at the title
+screen. The fork's free-memory figure doesn't rise as chunks are decommitted, so the pager then keeps going down to a
+few MB resident. That is a heavy test of the restores, not the console's behaviour (run41, run43: 110 s and 60 s, about
+3,500 restores a second).
+
 The new-game pad script is `$p=""; for($t=8;$t -le 900;$t+=3){$p+="${t}:A;${t}.2:;"}`, passed as
 `BOTW360_PAD_SCRIPT=$p`. The runtime holds each step for at least two swaps, so slow frames don't miss a press.
 

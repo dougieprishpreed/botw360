@@ -21,6 +21,7 @@
 #include "coreinit/mods.h"
 #include "coreinit/packfs.h"
 #include "diag.h"
+#include "io_counters.h"
 #include "hle.h"
 #include "os.h"
 #include "utf8_path.h"
@@ -255,45 +256,49 @@ Handle* get(uint32_t h) { return h && h < g_handles.size() ? &g_handles[h] : nul
 // Kernel ReadFile/WriteFile does not fault reserved pages in. Commit first; if a page in the span
 // is already committed but not writable (BOTW_WATCH), copy through a host buffer so the watch
 // still sees the user-mode store.
-size_t read_guest(FILE* f, uint32_t dst, size_t want) {
+// A read goes in pieces of 4 MB, each brought in (pager::kernel_access) just before it: a 77 MB file no longer commits
+// and leases all of its memory at once, so the pager can still make room while it comes in.
+constexpr size_t kGuestReadPiece = 4u << 20;
+
+template <class ReadFn>
+size_t read_guest_pieces(uint32_t dst, size_t want, ReadFn read) {
     if (!want) return 0;
-    pager::kernel_access(dst, want);
-    if (mem::commit(dst, want, true)) {
-        const size_t n = fread(mem::host(dst), 1, want, f);
-        gpu_pages::mark_file(dst, (uint32_t)n);
-        return n;
-    }
+    const io_counters::Read counted;
     size_t got = 0;
-    std::vector<uint8_t> tmp(std::min(want, (size_t)1 << 20));
     while (got < want) {
-        size_t chunk = std::min(tmp.size(), want - got);
-        size_t n = fread(tmp.data(), 1, chunk, f);
-        if (n) memcpy(mem::host(dst + (uint32_t)got), tmp.data(), n);
+        const size_t piece = std::min(want - got, kGuestReadPiece);
+        const uint32_t d = dst + (uint32_t)got;
+        pager::kernel_access(d, piece);
+        size_t n = 0;
+        if (mem::commit(d, piece, true)) {
+            n = read(got, mem::host(d), piece);
+            gpu_pages::mark_file(d, (uint32_t)n);
+        } else {
+            std::vector<uint8_t> tmp(std::min(piece, (size_t)1 << 20));
+            while (n < piece) {
+                const size_t chunk = std::min(tmp.size(), piece - n);
+                const size_t r = read(got + n, tmp.data(), chunk);
+                if (r) memcpy(mem::host(d + (uint32_t)n), tmp.data(), r);
+                n += r;
+                if (r < chunk) break;
+            }
+        }
         got += n;
-        if (n < chunk) break;
+        io_counters::read_bytes.fetch_add(n, std::memory_order_relaxed);
+        if (n < piece) break;
     }
     return got;
 }
 
-// the same from a packed file, at pos: one read of the pack
+size_t read_guest(FILE* f, uint32_t dst, size_t want) {
+    return read_guest_pieces(dst, want, [f](size_t, void* to, size_t n) { return fread(to, 1, n, f); });
+}
+
+// the same from a packed file, at pos
 size_t read_guest_pack(int32_t file, uint64_t pos, uint32_t dst, size_t want) {
-    if (!want) return 0;
-    pager::kernel_access(dst, want);
-    if (mem::commit(dst, want, true)) {
-        const size_t n = packfs::read(file, pos, mem::host(dst), want);
-        gpu_pages::mark_file(dst, (uint32_t)n);
-        return n;
-    }
-    size_t got = 0;
-    std::vector<uint8_t> tmp(std::min(want, (size_t)1 << 20));
-    while (got < want) {
-        const size_t chunk = std::min(tmp.size(), want - got);
-        const size_t n = packfs::read(file, pos + got, tmp.data(), chunk);
-        if (n) memcpy(mem::host(dst + (uint32_t)got), tmp.data(), n);
-        got += n;
-        if (n < chunk) break;
-    }
-    return got;
+    return read_guest_pieces(dst, want, [file, pos](size_t at, void* to, size_t n) {
+        return packfs::read(file, pos + at, to, n);
+    });
 }
 
 size_t write_guest(FILE* f, uint32_t src, size_t want) {

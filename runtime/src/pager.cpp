@@ -33,7 +33,9 @@ namespace {
 constexpr uint32_t kChunk = 0x10000, kShift = 16, kChunks = 1u << 16;
 constexpr uint32_t kStageSlots = 32;          // chunks copied out per stop of the world (2 MB)
 constexpr uint32_t kProbationMs = 400;        // untouched this long on probation: it goes
-constexpr uint32_t kLeaseMs = 5000;           // kernel_access: no probation for this long
+// kernel_access: no probation for this long, and for the transfer at 8 MB/s on top. File reads come in pieces of at
+// most 4 MB (fs.cpp), so a lease ends a few seconds after its read rather than pinning a whole big file's memory.
+constexpr uint32_t kLeaseMs = 2000;
 constexpr uint32_t kSwapSlots = 0x7FFF;       // < 2 GB: the console's newlib and FAT32 keep offsets 32-bit
 
 enum : uint8_t { kUnmanaged = 0, kAbsent, kResident, kProbation, kStaged, kStored, kDisk };
@@ -57,6 +59,9 @@ uint32_t g_nmanaged = 0;
 // budget: the test host's resident chunks; the console's free memory less a reserve
 uint32_t g_budget = 0;         // chunks (test host)
 uint64_t g_reserve = 0;        // bytes (console)
+// Below this (console: free memory; test host: resident chunks over the budget by a quarter) a thread about to commit
+// a chunk takes chunks out itself first (reclaim): a burst of commits outruns the pager thread's 20 ms rounds.
+uint64_t g_floor = 0;
 std::atomic<uint32_t> g_resident{0};  // managed chunks committed (resident or on probation)
 std::atomic<uint32_t> g_probation{0};
 
@@ -88,6 +93,7 @@ inline void watch_note(uint32_t idx, uint32_t from, uint32_t to, uint32_t why) {
     }
 }
 uint64_t* g_sum = nullptr;
+uint64_t g_zero_sum = 0;
 std::atomic<uint32_t> g_bad{0}, g_bad_first{0};
 uint64_t chunk_sum(const uint8_t* p) {
     const uint64_t* q = (const uint64_t*)p;
@@ -108,10 +114,14 @@ inline void relax() {
 #endif
 }
 void lock() {
-    for (;;) {
+    for (uint32_t spins = 0;;) {
         int z = 0;
         if (g_lock.compare_exchange_weak(z, 1, std::memory_order_acquire)) return;
-        while (g_lock.load(std::memory_order_relaxed)) relax();
+        while (g_lock.load(std::memory_order_relaxed)) {
+            relax();
+            // the holder may be switched out on this hardware thread or waiting on the drive (a swap read): let it run
+            if (++spins > 4000) plat::sleep_us(0);
+        }
     }
 }
 void unlock() { g_lock.store(0, std::memory_order_release); }
@@ -128,6 +138,8 @@ struct Stats {
     uint32_t back_probation, back_absent, back_staged, back_ring, back_disk, evicted, zero, spilled, aborted;
     uint64_t disk_us, ring_us;
 } g_st;
+// since the start, for the console's status screen (snapshot); reclaims: rounds a committing thread ran (reclaim)
+std::atomic<uint32_t> g_total_out{0}, g_total_back{0}, g_reclaims{0}, g_reclaim_fails{0};
 
 inline uint8_t* chunk_ptr(uint32_t idx) { return mem::host(idx << kShift); }
 
@@ -156,6 +168,7 @@ void slot_free(uint32_t s) {
 bool bring_in(uint32_t idx) {
     Chunk& c = g_c[idx];
     const uint32_t a = idx << kShift;
+    const uint8_t* from = nullptr;  // what a restored chunk's bytes come from (absent: zeros)
     switch (c.state) {
     case kResident:
         return true;
@@ -166,6 +179,7 @@ bool bring_in(uint32_t idx) {
         c.hot = 1;
         g_probation--;
         g_st.back_probation++;
+        g_total_back++;
         return true;
     case kAbsent:
         if (!plat::chunk_commit(a)) return false;
@@ -173,7 +187,8 @@ bool bring_in(uint32_t idx) {
         break;
     // the bytes are put together first and the chunk appears with all of them (plat::chunk_fill)
     case kStaged:
-        if (!plat::chunk_fill(a, g_stage + (size_t)c.loc * kChunk)) return false;
+        from = g_stage + (size_t)c.loc * kChunk;
+        if (!plat::chunk_fill(a, from)) return false;
         g_st.back_staged++;
         break;
     case kStored: {
@@ -183,7 +198,8 @@ bool bring_in(uint32_t idx) {
             LOG("[pager] FATAL: chunk %08x does not decompress from the ring", a);
             return false;
         }
-        if (!plat::chunk_fill(a, c.raw ? src : g_fill)) return false;
+        from = c.raw ? src : g_fill;
+        if (!plat::chunk_fill(a, from)) return false;
         g_st.back_ring++;
         g_st.ring_us += now_us() - t0;
         break;
@@ -192,7 +208,8 @@ bool bring_in(uint32_t idx) {
         const uint64_t t0 = now_us();
         if (!plat::swap_read((uint64_t)c.loc * kChunk, c.raw ? g_fill : g_dbuf, c.len)) return false;
         if (!c.raw && !pager_lz4::decompress(g_dbuf, c.len, g_fill, kChunk)) return false;
-        if (!plat::chunk_fill(a, g_fill)) return false;
+        from = g_fill;
+        if (!plat::chunk_fill(a, from)) return false;
         slot_free(c.loc);
         g_st.back_disk++;
         g_st.disk_us += now_us() - t0;
@@ -202,12 +219,14 @@ bool bring_in(uint32_t idx) {
         return false;
     }
     watch_note(idx, c.state, kResident, 2);
-    if (g_verify && g_sum[idx] != chunk_sum(chunk_ptr(idx))) {
+    // the bytes it came back from, not the chunk: once in place, a thread that doesn't fault may write it already
+    if (g_verify && g_sum[idx] != (from ? chunk_sum(from) : g_zero_sum)) {
         if (g_bad.fetch_add(1) == 0) g_bad_first = a;
     }
     c.state = kResident;
     c.hot = 1;
     g_resident++;
+    g_total_back++;
     return true;
 }
 
@@ -324,14 +343,15 @@ bool all_zero(const uint8_t* p) {
     return true;
 }
 
-// Takes up to kStageSlots chunks that stayed on probation out; returns how many went.
-uint32_t evict(uint32_t want, uint32_t now) {
+// Takes up to kStageSlots chunks that stayed on probation at least min_age ms out; returns how many went. One evictor
+// at a time (evict_lock): the staging slots are shared.
+uint32_t evict(uint32_t want, uint32_t now, uint32_t min_age = kProbationMs) {
     uint32_t cand[kStageSlots], n = 0;
     for (uint32_t steps = g_nmanaged; steps-- && n < want && n < kStageSlots;) {
         const uint32_t idx = g_managed[g_evict_hand];
         g_evict_hand = (g_evict_hand + 1) % g_nmanaged;
         const Chunk& c = g_c[idx];
-        if (c.state == kProbation && now - c.since >= kProbationMs && (int32_t)(c.lease - now) <= 0) cand[n++] = idx;
+        if (c.state == kProbation && now - c.since >= min_age && (int32_t)(c.lease - now) <= 0) cand[n++] = idx;
     }
     if (!n) return 0;
     uint32_t staged[kStageSlots], ns = 0;
@@ -373,6 +393,7 @@ uint32_t evict(uint32_t want, uint32_t now) {
                 watch_note(idx, kStaged, kAbsent, 5);
                 g_c[idx].state = kAbsent;
                 g_st.zero++;
+                g_total_out++;
             }
             unlock();
             continue;
@@ -402,6 +423,7 @@ uint32_t evict(uint32_t want, uint32_t now) {
             g_head = off + e;
             g_ring_used += e;
             g_st.evicted++;
+            g_total_out++;
         }
         unlock();
     }
@@ -418,6 +440,44 @@ uint32_t pressure() {
     if (!free_b || free_b >= g_reserve) return 0;
     return (uint32_t)((g_reserve - free_b) >> kShift) + 16;
 }
+
+// Below the floor: a commit now would eat into what the kernel and the GPU need (console), or the budget is overrun
+// by a quarter (test host).
+bool below_floor() {
+    if (g_budget) return g_resident.load() > g_budget + g_budget / 4;
+    const uint64_t free_b = plat::host_free_bytes();
+    return free_b && free_b < g_floor;
+}
+
+std::atomic<int> g_evict_busy{0};
+void evict_lock() {
+    for (;;) {
+        int z = 0;
+        if (g_evict_busy.compare_exchange_weak(z, 1, std::memory_order_acquire)) return;
+        plat::sleep_us(100);
+    }
+}
+void evict_unlock() { g_evict_busy.store(0, std::memory_order_release); }
+
+// A thread about to commit a chunk with memory below the floor (or after a commit failed: force) takes chunks out
+// itself rather than wait for the pager thread. Called with nothing of the pager's held; it stops the world like the
+// pager thread does, and allocates and logs nothing (it may run in the fault path).
+void reclaim(bool force) {
+    evict_lock();
+    if (force || below_floor()) {
+        const uint32_t now = now_ms();
+        constexpr uint32_t want = kStageSlots;
+        const uint32_t prob = g_probation.load();
+        if (prob < want * 2) sweep(want * 2 - prob, now);
+        // chunks just put on probation go too: the stop and the compare keep them right, a hot one faults back
+        const uint32_t got = evict(want, now, 0);
+        g_reclaims++;
+        if (!got) g_reclaim_fails++;
+    }
+    evict_unlock();
+}
+
+inline bool needs_commit(uint8_t s) { return s == kAbsent || s >= kStaged; }
 
 void watch_poll() {
     static uint32_t last_v = 0xDEADBEEF, last_n = 0;
@@ -452,13 +512,19 @@ void report(uint32_t now) {
     if (g_verify)
         LOG("[pager] verify: %u chunks came back different from what went out (first %08x)", g_bad.load(),
             g_bad_first.load());
+    static uint32_t last_reclaims = 0, last_fails = 0;
+    const uint32_t rc = g_reclaims.load(), rf = g_reclaim_fails.load();
     LOG("[pager] resident %u MB (probation %u MB), ring %u MB of %u (%u chunks), swap %u MB (%u chunks), absent %u MB; "
         "last 10 s: %u out (%u all zero, %u kept: written during the copy), %u to swap; %u back (probation %u, new %u, "
-        "staged %u, ring %u at %.0f us, swap %u at %.0f us)%s",
+        "staged %u, ring %u at %.0f us, swap %u at %.0f us); %u reclaims by committing threads (%u found nothing); "
+        "%llu MB free%s",
         (n[kResident] + n[kProbation]) >> 4, n[kProbation] >> 4, g_ring_used >> 20, g_ring_size >> 20, n[kStored],
         g_slots_used >> 4, n[kDisk], n[kAbsent] >> 4, s.evicted + s.zero, s.zero, s.aborted, s.spilled, back,
         s.back_probation, s.back_absent, s.back_staged, s.back_ring, s.back_ring ? (double)s.ring_us / s.back_ring : 0.0,
-        s.back_disk, s.back_disk ? (double)s.disk_us / s.back_disk : 0.0, g_budget ? "" : " (console budget)");
+        s.back_disk, s.back_disk ? (double)s.disk_us / s.back_disk : 0.0, rc - last_reclaims, rf - last_fails,
+        (unsigned long long)(plat::host_free_bytes() >> 20), g_budget ? "" : " (console budget)");
+    last_reclaims = rc;
+    last_fails = rf;
 }
 
 void* pager_main(void*) {
@@ -468,6 +534,17 @@ void* pager_main(void*) {
         const uint32_t now = now_ms();
         uint32_t want = pressure();
         if (want) {
+            static bool said = false;
+            if (!said) {
+                said = true;
+                if (g_budget)
+                    LOG("[pager] %u MB resident, over the %u MB budget: chunks start going out", g_resident.load() >> 4,
+                        g_budget >> 4);
+                else
+                    LOG("[pager] memory short (%llu MB free, keeping %llu): chunks start going out",
+                        (unsigned long long)(plat::host_free_bytes() >> 20), (unsigned long long)(g_reserve >> 20));
+            }
+            evict_lock();
             // enough on probation that the evictor finds candidates next round too
             const uint32_t prob = g_probation.load();
             if (prob < want * 2 + 64) sweep(want * 2 + 64 - prob, now);
@@ -476,6 +553,7 @@ void* pager_main(void*) {
                 if (!got) break;
                 want = got >= want ? 0 : want - got;
             }
+            evict_unlock();
         }
         if (g_watch) watch_poll();
         report(now);
@@ -518,6 +596,8 @@ void init() {
     if (!on) return;
     const char* res = switches::get("BOTW360_PAGER_RESERVE_MB");
     g_reserve = (uint64_t)(res && atoi(res) > 0 ? atoi(res) : 64) << 20;
+    const char* fl = switches::get("BOTW360_PAGER_FLOOR_MB");
+    g_floor = fl && atoi(fl) > 0 ? (uint64_t)atoi(fl) << 20 : g_reserve / 2;
     g_c = (Chunk*)big(sizeof(Chunk) * kChunks);
     g_managed = (uint32_t*)big(sizeof(uint32_t) * kChunks);
     g_stage = big((size_t)kStageSlots * kChunk);
@@ -539,6 +619,7 @@ void init() {
         if (g_verify) {
             uint8_t* z = big(kChunk);
             const uint64_t zs = chunk_sum(z);
+            g_zero_sum = zs;
             free(z);
             for (uint32_t i = 0; i < kChunks; i++) g_sum[i] = zs;  // absent: comes back zero-filled
         }
@@ -571,38 +652,68 @@ void init() {
         return;
     }
     pthread_detach(th);
-    LOG("[pager] on: %u MB managed (%u MB resident now), %s, ring %u MB, swap file %s%s", g_nmanaged >> 4,
-        g_resident.load() >> 4,
+    LOG("[pager] on: %u MB managed (%u MB resident now), %s, ring %u MB, swap file %s%s; %llu MB free now",
+        g_nmanaged >> 4, g_resident.load() >> 4,
         g_budget ? (std::string("budget ") + std::to_string(g_budget >> 4) + " MB").c_str()
-                 : (std::string("keeping ") + std::to_string(g_reserve >> 20) + " MB free").c_str(),
-        ring_mb, swap.c_str(), g_swap ? "" : " (could not be opened: no swapping)");
+                 : (std::string("keeping ") + std::to_string(g_reserve >> 20) + " MB free, committing threads make room "
+                                "below " + std::to_string(g_floor >> 20)).c_str(),
+        ring_mb, swap.c_str(), g_swap ? "" : " (could not be opened: no swapping)",
+        (unsigned long long)(plat::host_free_bytes() >> 20));
 }
 
 bool fault(uint32_t addr) {
     if (!g_on) return false;
     const uint32_t idx = addr >> kShift;
     if (g_c[idx].state == kUnmanaged) return false;
-    lock();
-    const bool ok = bring_in(idx);
-    unlock();
-    return ok;
+    for (int tries = 0;; tries++) {
+        // a commit with memory short: room first (the state read unlocked is a hint; bring_in decides under the lock)
+        if (needs_commit(g_c[idx].state) && below_floor()) reclaim(false);
+        lock();
+        const bool ok = bring_in(idx);
+        const bool commit = needs_commit(g_c[idx].state);
+        unlock();
+        // a commit that failed (out of memory): take chunks out whatever the floor says, a few times, before the
+        // platform reports the fault
+        if (ok || !commit || tries >= 4) return ok;
+        reclaim(true);
+    }
 }
 
 void kernel_access(uint32_t addr, size_t bytes) {
     if (!g_on || !bytes) return;
     // as long as the slowest drive (the console's USB, 1 KB requests: ~4 MB/s) takes, and some
-    const uint32_t until = now_ms() + kLeaseMs + (uint32_t)(bytes / 2000);
+    const uint32_t until = now_ms() + kLeaseMs + (uint32_t)(bytes / 8000);
     for (uint64_t a = addr & ~(uint64_t)(kChunk - 1); a < (uint64_t)addr + bytes; a += kChunk) {
         const uint32_t idx = (uint32_t)(a >> kShift);
         if (g_c[idx].state == kUnmanaged) continue;
-        lock();
-        g_c[idx].lease = until;
-        bring_in(idx);
-        unlock();
+        for (int tries = 0;; tries++) {
+            if (needs_commit(g_c[idx].state) && below_floor()) reclaim(false);
+            lock();
+            if ((int32_t)(g_c[idx].lease - until) < 0) g_c[idx].lease = until;
+            const bool ok = bring_in(idx);
+            const bool commit = needs_commit(g_c[idx].state);
+            unlock();
+            if (ok || !commit || tries >= 4) break;
+            reclaim(true);
+        }
     }
 }
 
 void thread_attach() { plat::thread_attach(); }
+
+void snapshot(Snapshot* s) {
+    s->on = g_on;
+    s->resident_mb = g_resident.load() >> 4;
+    s->probation_mb = g_probation.load() >> 4;
+    s->ring_mb = g_ring_used >> 20;
+    s->swap_mb = g_slots_used >> 4;
+    s->out = g_total_out.load();
+    s->back = g_total_back.load();
+    s->reclaims = g_reclaims.load();
+    s->reclaim_fails = g_reclaim_fails.load();
+    s->locked = g_lock.load(std::memory_order_relaxed) != 0;
+    s->evicting = g_evict_busy.load(std::memory_order_relaxed) != 0;
+}
 
 void fatal_report() {
     if (!g_on) return;

@@ -27,4 +27,10 @@ void kernel_access(uint32_t addr, size_t bytes);
 void fatal_report();
 // Every thread that may touch guest memory, at its start (world_stop).
 void thread_attach();
+// The console's status screen: counters read without any lock.
+struct Snapshot {
+    bool on, locked, evicting;
+    uint32_t resident_mb, probation_mb, ring_mb, swap_mb, out, back, reclaims, reclaim_fails;
+};
+void snapshot(Snapshot* s);
 }  // namespace pager

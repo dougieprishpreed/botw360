@@ -27,6 +27,48 @@ Read this first. docs/ARCHITECTURE.md explains the design; docs/BUILDING.md has 
 - Not seen on hardware yet: the code cache (`code.pak`), the pager and its swap file, the audio thread and the FATX
   name mapping.
 
+## The fifth candidate (2026-12-18)
+
+Copied to the user's `E:\Apps\botw360` by `tools/xsdk/stage.py`. default.xex (image 0x82000000-0x8B930000, MD5
+4414C5C389C0CC3C32663544FB172C4B) and code.pak come from the same build. The packs and the shader cache are unchanged.
+
+- The fourth candidate froze on the boot loading screen after `AOC_ListTitle: DLC not installed` (3.8 s). Its console
+  log (copy: `work/console-logs/candidate4.default.log`) ends at that line, and so did the screen. Nothing flushed the
+  log during a run, so a power-off lost its tail.
+- Why the pager is the suspect: in Xenia the game touches about 174 MB by 5 s and 270 MB by 10 s from that point. The
+  console's first paging (the first evictions and stops of the world, never run on hardware) likely starts right
+  there.
+- What changed:
+  - Guest file reads go in 4 MB pieces, each committed and leased for 2 s plus 8 MB/s. Before, a whole file (up to
+    77 MB, TitleBG.pack) was committed and leased for up to 43 s, which left the pager nothing to evict.
+  - Committing threads make room themselves below a floor: half the reserve, or `BOTW360_PAGER_FLOOR_MB`. A commit that
+    fails is retried after a forced reclaim. One evictor at a time. The pager's spinlock yields after 4,000 spins.
+  - Stop watch: the threads of a stop that lasts a second are resumed, and it is logged (docs/ARCHITECTURE.md).
+  - The log has a writer thread of its own: it pumps every 50 ms and flushes every 2 s while lines come (10 s
+    otherwise), so a power-off loses about 2 s. The fault handler flushes before it ends the title.
+  - Status screen: three cyan state lines above the log tail. When nothing has been logged for 8 s they also go into
+    the log every 5 s as `[status] stalled: ...`.
+  - `memory: N MB free after the loader`.
+- Checked:
+  - Test host, 60 MB budget with `BOTW360_PAGER_VERIFY=1`: 0 bad chunks, about 2,000 reclaims in the first 10 s, and
+    frames continue. The verify check now sums the bytes a chunk came back from, not the chunk after it went back in
+    (a thread may already write it).
+  - Xenia, paging forced (`BOTW360_PAGER_NOSTOP=1`, docs/XENIA.md): 110 s and 60 s runs with about 3,500 restores a
+    second, no fault.
+- Not checked: the stop of the world on hardware. Xenia can't model it: with suspensions on, it hangs at the first
+  stops, inside its own global lock.
+
+If it stalls, ask for a photo of the screen and default.log. The three cyan lines:
+
+1. `<s> s | last line <s> s ago | free <MB> | pager <MB> (probation) ring swap`: console free memory and what the
+   pager holds.
+2. `stop <s> (<count>, longest <ms>, late <n>, broken <n>) | out back, reclaims (empty), lock, evict`. A stop under way
+   for seconds is a stuck stop; "broken" counts the ones the watch ended.
+3. `log lock <s>, write <s> | reads <n> in flight (latest <s> ago), <n> done | hw thread ages ...`.
+   - A log lock held for seconds means a thread is stuck while logging.
+   - A read in flight for seconds means a file read is stuck.
+   - A hardware thread whose age stays above 1 s is held by a thread spinning above normal priority.
+
 ## The fourth candidate (2026-12-17, late)
 
 Copied to the user's `E:\Apps\botw360` by `tools/xsdk/stage.py`. default.xex (image 0x82000000-0x8B930000) and
