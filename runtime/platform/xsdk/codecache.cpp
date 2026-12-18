@@ -95,6 +95,7 @@ bool read_at(uint32_t off, void* dst, uint32_t bytes) {
 bool open_pack() {
     g_tried = true;
     const std::string path = g_game_root + "/code.pak";
+    LOG("[code] opening %s", path.c_str());
     g_fd = open(path.c_str(), O_RDONLY);
     if (g_fd < 0) {
         LOG("[code] no %s: functions left out of the XEX can't run", path.c_str());
@@ -208,7 +209,10 @@ extern "C" void rt_page_in(PPCContext* c, uint32_t addr) {
         std::lock_guard<std::mutex> l(g_mu);
         fn = find_loaded(addr);
         if (!fn) {
-            if (!g_tried) open_pack();
+            if (!g_tried) {
+                LOG("[code] first call to a function in the pack: %08x (lr %08x)", addr, c->lr);
+                open_pack();
+            }
             const FuncRow* row = g_fd >= 0 && g_pool ? find_row(addr) : nullptr;
             if (!row || !load_module(row->module)) rt_cold(c, addr);
             fn = find_loaded(addr);

@@ -505,7 +505,8 @@ bool enabled() { return g_on; }
 void init() {
 #if defined(__XSDK__)
     const char* off = switches::get("BOTW360_PAGER");
-    const bool on = !(off && off[0] == '0');
+    // all of guest memory committed up front (plat_xsdk.cpp): nothing to page
+    const bool on = !(off && off[0] == '0') && !switches::on("BOTW360_COMMIT_ALL");
     const uint32_t ring_mb = 48;
 #else
     const char* mb = switches::get("BOTW360_PAGER_MB");

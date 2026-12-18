@@ -142,6 +142,13 @@ void wait_reg_mem(uint32_t p) {
     if (!(w0 & 0x10)) return;  // register wait: nothing to wait for without a GPU pipeline
     uint32_t addr = w1 & ~3u, op = w0 & 7;
     auto start = std::chrono::steady_clock::now();
+    const uint64_t t0 = render::frame_times_on() ? render::frame_time_now_us() : 0;
+    struct Account {
+        uint64_t t0;
+        ~Account() {
+            if (t0) render::frame_time_add(render::FT_REG_MEM, render::frame_time_now_us() - t0);
+        }
+    } account{t0};
     int warned = 0;
     for (uint32_t spins = 0;; spins++) {
         if (compare(op, rd(addr) & mask, ref)) return;
@@ -173,6 +180,13 @@ void mem_semaphore(uint32_t p) {
         std::lock_guard<std::mutex> l(sem_lock);
         w64le(addr, r64le(addr) + 1);
     } else if (sig == 7) {
+        const uint64_t t0 = render::frame_times_on() ? render::frame_time_now_us() : 0;
+        struct Account {
+            uint64_t t0;
+            ~Account() {
+                if (t0) render::frame_time_add(render::FT_SEM, render::frame_time_now_us() - t0);
+            }
+        } account{t0};
         for (uint32_t spins = 0;; spins++) {
             {
                 std::lock_guard<std::mutex> l(sem_lock);
@@ -259,9 +273,13 @@ void packet3(uint32_t it, uint32_t p, uint32_t n, int depth) {
             break;
         }
         case IT_HLE_WAIT_FOR_FLIP: {
-            std::unique_lock<std::mutex> l(g_sync_lock);
-            uint64_t c = g_flip_counter;
-            g_flip_cv.wait_for(l, std::chrono::milliseconds(200), [&] { return g_flip_counter != c; });
+            const uint64_t t0 = render::frame_times_on() ? render::frame_time_now_us() : 0;
+            {
+                std::unique_lock<std::mutex> l(g_sync_lock);
+                uint64_t c = g_flip_counter;
+                g_flip_cv.wait_for(l, std::chrono::milliseconds(200), [&] { return g_flip_counter != c; });
+            }
+            if (t0) render::frame_time_add(render::FT_FLIP, render::frame_time_now_us() - t0);
             break;
         }
         case IT_INDEX_TYPE:  // LatteCP_itIndexType
@@ -331,6 +349,11 @@ void gpu_thread() {
         Submission s;
         {
             std::unique_lock<std::mutex> l(g_q_lock);
+            if (g_q.empty() && render::frame_times_on()) {
+                const uint64_t t0 = render::frame_time_now_us();
+                g_q_cv.wait(l, [] { return !g_q.empty(); });
+                render::frame_time_add(render::FT_IDLE, render::frame_time_now_us() - t0);
+            }
             g_q_cv.wait(l, [] { return !g_q.empty(); });
             s = g_q.front();
             g_q.pop_front();

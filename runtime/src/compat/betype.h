@@ -66,22 +66,40 @@ constexpr T SwapEndian(T value)
 	return value;
 }
 
-#ifndef WIN32
-//static_assert(false, "_BE and _LE need to be adjusted");
+// botw360: Cemu only ran on little-endian hosts, so it swapped unconditionally. The Xbox 360 is big-endian like the
+// guest: there a guest value is already in host order (GX2Init read its argument list byte-swapped and never saw the
+// game's command pool, 2026-12-17). GuestOrder converts between guest memory and a host value on either host;
+// SwapEndian stays the plain byte swap.
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+inline constexpr bool kHostBigEndian = true;
+#else
+inline constexpr bool kHostBigEndian = false;
 #endif
+
+template <typename T>
+constexpr T GuestOrder(T value)
+{
+	if constexpr (kHostBigEndian)
+		return value;
+	else
+		return SwapEndian(value);
+}
 
 // swap if native isn't big endian
 template <typename T>
 constexpr T _BE(T value)
 {
-	return SwapEndian(value);
+	return GuestOrder(value);
 }
 
 // swap if native isn't little endian
 template <typename T>
 constexpr T _LE(T value)
 {
-	return value;
+	if constexpr (kHostBigEndian)
+		return SwapEndian(value);
+	else
+		return value;
 }
 
 template <typename T>
@@ -92,7 +110,7 @@ public:
 
 	// copy
 	constexpr betype(T value)
-		: m_value(SwapEndian(value)) {}
+		: m_value(GuestOrder(value)) {}
 
 	constexpr betype(const betype& value) = default; // required for trivially_copyable
 	//constexpr betype(const betype& value)
@@ -111,7 +129,7 @@ public:
 	}
 
 	// returns LE value
-	constexpr T value() const { return SwapEndian<T>(m_value); }
+	constexpr T value() const { return GuestOrder<T>(m_value); }
 
 	// returns BE value
 	constexpr T bevalue() const { return m_value; }
@@ -120,31 +138,31 @@ public:
 
 	betype<T>& operator+=(const betype<T>& v)
 	{
-		m_value = SwapEndian(T(value() + v.value()));
+		m_value = GuestOrder(T(value() + v.value()));
 		return *this;
 	}
 
 	betype<T>& operator+=(const T& v) requires std::integral<T>
 	{
-		m_value = SwapEndian(T(value() + v));
+		m_value = GuestOrder(T(value() + v));
 		return *this;
 	}
 
 	betype<T>& operator-=(const betype<T>& v)
 	{
-		m_value = SwapEndian(T(value() - v.value()));
+		m_value = GuestOrder(T(value() - v.value()));
 		return *this;
 	}
 
 	betype<T>& operator*=(const betype<T>& v)
 	{
-		m_value = SwapEndian(T(value() * v.value()));
+		m_value = GuestOrder(T(value() * v.value()));
 		return *this;
 	}
 
 	betype<T>& operator/=(const betype<T>& v)
 	{
-		m_value = SwapEndian(T(value() / v.value()));
+		m_value = GuestOrder(T(value() / v.value()));
 		return *this;
 	}
 
@@ -170,7 +188,7 @@ public:
 	betype<T> operator|(const T& v) const requires (requires (T& x, const T& y) { x | y; })
 	{
 		betype<T> tmp(*this);
-		tmp.m_value = tmp.m_value | SwapEndian(v);
+		tmp.m_value = tmp.m_value | GuestOrder(v);
 		return tmp;
 	}
 
@@ -182,13 +200,13 @@ public:
 
 	betype<T>& operator>>=(std::size_t idx) requires std::integral<T>
 	{
-		m_value = SwapEndian(T(value() >> idx));
+		m_value = GuestOrder(T(value() >> idx));
 		return *this;
 	}
 
 	betype<T>& operator<<=(std::size_t idx) requires std::integral<T>
 	{
-		m_value = SwapEndian(T(value() << idx));
+		m_value = GuestOrder(T(value() << idx));
 		return *this;
 	}
 
@@ -200,7 +218,7 @@ public:
 	// pre-increment
 	betype<T>& operator++() requires std::integral<T>
 	{
-		m_value = SwapEndian(T(value() + 1));
+		m_value = GuestOrder(T(value() + 1));
 		return *this;
 	}
 
@@ -208,14 +226,14 @@ public:
 	betype<T> operator++(int) requires std::integral<T>
 	{
 		betype<T> tmp(*this);
-		m_value = SwapEndian(T(value() + 1));
+		m_value = GuestOrder(T(value() + 1));
 		return tmp;
 	}
 
 	// pre-decrement
 	betype<T>& operator--() requires std::integral<T>
 	{
-		m_value = SwapEndian(T(value() - 1));
+		m_value = GuestOrder(T(value() - 1));
 		return *this;
 	}
 
@@ -223,7 +241,7 @@ public:
 	betype<T> operator--(int) requires std::integral<T>
 	{
 		betype<T> tmp(*this);
-		m_value = SwapEndian(T(value() - 1));
+		m_value = GuestOrder(T(value() - 1));
 		return tmp;
 	}
 

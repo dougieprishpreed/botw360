@@ -1,6 +1,7 @@
 // GX2 core: GX2Init, command buffer pool and submission, display lists, timestamps,
 // swap/vsync/flip and event callbacks. Packet layouts follow Cemu's GX2_Command.cpp / GX2.cpp.
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -257,16 +258,27 @@ enum InitArg : uint32 { EndOfArgs = 0, CommandPoolBase = 1, CommandPoolSize = 2 
 void GX2Init(betype<uint32>* args) {
     if (g_init_count++) return;
     uint32 base = 0, size = 0;
+    char seen[96] = "";
+    size_t k = 0;
     if (args)
-        for (;;) {
+        for (int n = 0; n < 8; n++) {
             uint32 id = *args++;
             if (id == EndOfArgs) break;
             uint32 v = *args++;
+            k += (size_t)snprintf(seen + k, k < sizeof seen ? sizeof seen - k : 0, " %u=%08x", id, v);
             if (id == CommandPoolBase) base = v;
             else if (id == CommandPoolSize) size = v;
         }
+    LOG("GX2Init: arguments%s", args ? (seen[0] ? seen : " (none)") : " (no list)");
     if (!size) size = 0x400000;
     if (!base) base = os::default_heap_alloc(size, 0x100);
+    // a caller that gives no pool when MEM2's heap is full (the game's root heap takes all of it) still gets one, from
+    // the runtime's own guest area. BotW gives its own pool; on the console it went unseen while betype read this
+    // list byte-swapped (2026-12-17), and boot stopped with no command pool on the loading screen.
+    if (!base) {
+        base = mem::sys_alloc(size, 0x100);
+        LOG("GX2Init: MEM2's heap had no %u KB for the command pool; taken from the runtime's area", size >> 10);
+    }
     mem::commit(base, size, true);
     g_pool_base = base;
     g_pool_size = size;

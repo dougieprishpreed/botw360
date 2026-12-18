@@ -51,6 +51,9 @@ bool load_main(const std::string& path) {
         LOG("loader: cannot open %s", path.c_str());
         return false;
     }
+    // unbuffered: newlib's fread then reads straight into raw in one call; buffered, it refilled 1 KB a request
+    // (xsdk-stdio-and-edram-traps): 23 MB in ~6.5 s on the console's USB drive, 25,855 reads in Xenia
+    setvbuf(f, nullptr, _IONBF, 0);
     std::vector<uint8_t> raw;
     fseek(f, 0, SEEK_END);
     raw.resize(ftell(f));

@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -534,13 +535,21 @@ void fetch_attr(const Attr& a, const uint8_t* src, float out[4]) {
 }
 
 // ---- render passes ----
+// Every byte is a member: the map compares keys with memcmp and pipeline keys hash them (padding was left unset).
 struct PassKey {
     VkFormat color[4] = {};
     uint32_t n_color = 0;
     VkFormat depth = VK_FORMAT_UNDEFINED;
-    bool clear = false;
+    uint8_t clear = 0;
+    uint8_t scratch = 0;  // colour attachments that are stand-ins: neither loaded nor stored
+    uint8_t pad[2] = {};
     bool operator<(const PassKey& o) const { return memcmp(this, &o, sizeof *this) < 0; }
 };
+static_assert(sizeof(PassKey) == 28, "PassKey has padding");
+
+// stand-in colour targets live at fake addresses from here (write mask 0: nothing the game sees)
+constexpr uint32_t kStandInBase = 0xFFF00000u;
+bool stand_in(const Surface* s) { return s->addr >= kStandInBase; }
 std::map<PassKey, VkRenderPass> g_passes;
 
 VkRenderPass render_pass(const PassKey& k) {
@@ -552,8 +561,14 @@ VkRenderPass render_pass(const PassKey& k) {
     for (uint32_t i = 0; i < k.n_color; i++, n++) {
         at[n].format = k.color[i];
         at[n].samples = VK_SAMPLE_COUNT_1_BIT;
-        at[n].loadOp = k.clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-        at[n].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        if (k.scratch >> i & 1) {
+            // vulkan4xenon then neither fills its eDRAM tile from memory nor copies it out at the pass's end
+            at[n].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            at[n].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        } else {
+            at[n].loadOp = k.clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+            at[n].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        }
         at[n].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         at[n].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         at[n].initialLayout = at[n].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -633,16 +648,18 @@ bool in_pass(const Surface* s) {
     return g_pass.depth == s;
 }
 
-void begin_pass(Surface* const* color, uint32_t n_color, Surface* depth) {
+// false when the device refused the pass or its framebuffer (logged where it was made): the draw is left out
+bool begin_pass(Surface* const* color, uint32_t n_color, Surface* depth) {
     if (g_pass.open && g_pass.n_color == n_color && g_pass.depth == depth &&
         std::equal(color, color + n_color, g_pass.color))
-        return;
+        return true;
     end_pass();
     PassKey k;
     FbKey fk{};
     uint32_t w = UINT32_MAX, h = UINT32_MAX;
     for (uint32_t i = 0; i < n_color; i++) {
         k.color[i] = color[i]->img.format;
+        if (stand_in(color[i])) k.scratch |= 1u << i;
         fk.views[fk.n++] = color[i]->img.view;
         w = std::min(w, color[i]->img.width);
         h = std::min(h, color[i]->img.height);
@@ -659,7 +676,8 @@ void begin_pass(Surface* const* color, uint32_t n_color, Surface* depth) {
     fk.h = h;
     VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     bi.renderPass = fk.rp;
-    bi.framebuffer = framebuffer(fk);
+    bi.framebuffer = fk.rp ? framebuffer(fk) : VK_NULL_HANDLE;
+    if (!bi.framebuffer) return false;
     bi.renderArea = {{0, 0}, {w, h}};
     vkCmdBeginRenderPass(g_vk.cb(), &bi, VK_SUBPASS_CONTENTS_INLINE);
     g_pass.open = true;
@@ -671,6 +689,7 @@ void begin_pass(Surface* const* color, uint32_t n_color, Surface* depth) {
     g_pass.w = w;
     g_pass.h = h;
     st.passes++;
+    return true;
 }
 
 // ---- pipelines ----
@@ -1522,7 +1541,7 @@ void draw(const uint32_t* regs, uint32_t packet, uint32_t p, uint32_t n) {
             if (!s) continue;
             // targets below this one that are off get stand-ins, as attachments can't be left out
             while (n_color < (uint32_t)t) {
-                color[n_color] = surface_get(0xFFF00000u + n_color * 0x10000u, 0x1A, s->pitch, s->height, 0, false);
+                color[n_color] = surface_get(kStandInBase + n_color * 0x10000u, 0x1A, s->pitch, s->height, 0, false);
                 write_mask[n_color++] = 0;
             }
             color[n_color] = s;
@@ -1584,7 +1603,7 @@ void draw(const uint32_t* regs, uint32_t packet, uint32_t p, uint32_t n) {
         for (uint32_t i = 0; i < keep; i++)
             if (!(ps.r.outputs >> i & 1 && write_mask[i]) && ref &&
                 (color[i]->img.width != ref->img.width || color[i]->img.height != ref->img.height)) {
-                color[i] = surface_get(0xFFF00000u + i * 0x10000u, 0x1A, ref->pitch, ref->height, 0, false);
+                color[i] = surface_get(kStandInBase + i * 0x10000u, 0x1A, ref->pitch, ref->height, 0, false);
                 write_mask[i] = 0;
             }
         n_color = keep;
@@ -1592,6 +1611,18 @@ void draw(const uint32_t* regs, uint32_t packet, uint32_t p, uint32_t n) {
             skip("no colour written and no depth");
             return;
         }
+    }
+    // Depth-only draws (shadow maps, depth pre-passes) get a stand-in colour target the depth's size: vulkan4xenon's
+    // subpasses take one to four colour attachments (render_pass.c), and the host takes the same path. Its write mask
+    // is 0 and it is neither loaded nor stored, so it costs eDRAM room only.
+    if (!n_color && depth) {
+        color[0] = surface_get(kStandInBase, 0x1A, depth->pitch, depth->height, 0, false);
+        if (!color[0]) {
+            skip("no stand-in colour target");
+            return;
+        }
+        write_mask[0] = 0;
+        n_color = 1;
     }
     const PsInputs ps_in = ps_inputs_from_regs(regs);
     // the vertices, before the vertex shader: the attributes the GPU reads straight take their swizzles there
@@ -1653,6 +1684,20 @@ void draw(const uint32_t* regs, uint32_t packet, uint32_t p, uint32_t n) {
     std::vector<TexBind> vtex, ptex;
     resolve_textures(vs, true, regs, vsi, vtex);
     resolve_textures(ps, false, regs, psi, ptex);
+    // a texture binding whose view or sampler the device refused leaves the draw out (one entry a binding: blocks
+    // have neither)
+    for (const Shader* sh : {&vs, &ps}) {
+        const std::vector<TexBind>& list = sh == &vs ? vtex : ptex;
+        for (size_t i = 0; i < list.size(); i++) {
+            const BindingUse& b = sh->r.bindings[i];
+            if (b.kind != BindingUse::Texture || (list[i].view && list[i].sampler)) continue;
+            char why[96];
+            snprintf(why, sizeof why, "%s the device refused (%s texture, dim %d)", !list[i].view ? "a view" : "a sampler",
+                     sh == &vs ? "vertex" : "pixel", (int)(sh == &vs ? vsi : psi).tex_dim[b.index]);
+            skip(why);
+            return;
+        }
+    }
     // 2: room for the rest at once
     VkDeviceSize need = 0;
     uint32_t ubos = 0, images = 0;
@@ -1690,7 +1735,10 @@ void draw(const uint32_t* regs, uint32_t packet, uint32_t p, uint32_t n) {
     st.direct_attrs += g.direct;
     st.converted_attrs += g.converted;
 
-    begin_pass(color, n_color, depth);
+    if (!begin_pass(color, n_color, depth)) {
+        skip("render pass refused");
+        return;
+    }
     for (uint32_t i = 0; i < n_color; i++) color[i]->last_drawn = g_draw_seq;
     if (depth) depth->last_drawn = g_draw_seq;
 
@@ -1772,19 +1820,27 @@ void clear_surface(Surface* s, const float* rgba, float depth, uint32_t stencil,
             (unsigned long long)g_draw_seq);
     end_pass();
     PassKey k;
-    if (s->depth) k.depth = s->img.format;
-    else {
+    FbKey fk{};
+    if (s->depth) {
+        // a depth pass takes a stand-in colour attachment (vulkan4xenon's take one to four), neither loaded nor stored
+        Surface* stand = surface_get(kStandInBase, 0x1A, s->pitch, s->height, 0, false);
+        if (!stand) return;
+        k.color[0] = stand->img.format;
+        k.n_color = 1;
+        k.scratch = 1;
+        k.depth = s->img.format;
+        fk.views[fk.n++] = stand->img.view;
+    } else {
         k.color[0] = s->img.format;
         k.n_color = 1;
     }
+    fk.views[fk.n++] = s->img.view;
     k.clear = true;
-    FbKey fk{};
     fk.rp = render_pass(k);
-    fk.views[0] = s->img.view;
-    fk.n = 1;
     fk.w = s->img.width;
     fk.h = s->img.height;
-    VkClearValue cv{};
+    VkClearValue cvs[2]{};
+    VkClearValue& cv = cvs[fk.n - 1];
     if (s->depth) {
         cv.depthStencil = {depth, stencil};
     } else {
@@ -1792,17 +1848,19 @@ void clear_surface(Surface* s, const float* rgba, float depth, uint32_t stencil,
     }
     VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     bi.renderPass = fk.rp;
-    bi.framebuffer = framebuffer(fk);
+    bi.framebuffer = fk.rp ? framebuffer(fk) : VK_NULL_HANDLE;
+    if (!bi.framebuffer) return;  // refused by the device (logged where it was made)
     bi.renderArea = {{0, 0}, {fk.w, fk.h}};
-    bi.clearValueCount = 1;
-    bi.pClearValues = &cv;
+    bi.clearValueCount = fk.n;
+    bi.pClearValues = cvs;
     if (s->depth && !(d && stc)) {
         // part of a depth-stencil surface: clear attachments inside a loading pass
         PassKey lk = k;
         lk.clear = false;
         bi.renderPass = render_pass(lk);
         fk.rp = bi.renderPass;
-        bi.framebuffer = framebuffer(fk);
+        bi.framebuffer = fk.rp ? framebuffer(fk) : VK_NULL_HANDLE;
+        if (!bi.framebuffer) return;
         bi.clearValueCount = 0;
         vkCmdBeginRenderPass(g_vk.cb(), &bi, VK_SUBPASS_CONTENTS_INLINE);
         VkClearAttachment ca{};
@@ -1822,7 +1880,8 @@ void clear_surface(Surface* s, const float* rgba, float depth, uint32_t stencil,
 void ensure_tv() {
     if (g_tv.image) return;
     image_create(g_tv, VK_FORMAT_R8G8B8A8_UNORM, 1280, 720, 1, 1,
-                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);  // scan-outs draw into it (draw_copy)
     image_init_layout(g_vk.cb(), g_tv);
     VkClearColorValue c{};
     VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -1864,6 +1923,17 @@ VkShaderModule module_from(const uint32_t* words, size_t bytes) {
     return m;
 }
 
+// BOTW360_PRESENT_TEST, a display check (off by default): 1 clears each swapchain image to magenta in the present pass
+// and draws nothing (the render pass, its resolve and the swap); 2 fills the TV image green before the usual draw of it
+// (sampling and the drawn triangle too). A black screen with 1 = the frames never reach the display at all.
+int present_test() {
+    static const int mode = [] {
+        const char* e = switches::get("BOTW360_PRESENT_TEST");
+        return e ? atoi(e) : 0;
+    }();
+    return mode;
+}
+
 bool present_setup() {
     if (g_present.pipe) return true;
     if (g_present.tried || !g_vk.swapchain) return false;
@@ -1871,7 +1941,7 @@ bool present_setup() {
     VkAttachmentDescription at{};
     at.format = VK_FORMAT_B8G8R8A8_UNORM;
     at.samples = VK_SAMPLE_COUNT_1_BIT;
-    at.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    at.loadOp = present_test() == 1 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     at.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     at.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -1985,7 +2055,10 @@ bool present_setup() {
         g_present.pipe = VK_NULL_HANDLE;
         return false;
     }
-    LOG("[render] presenting to %zu swapchain images", g_present.views.size());
+    LOG("[render] presenting to %zu swapchain images%s", g_present.views.size(),
+        present_test() == 1   ? " (test: magenta clears, no draw)"
+        : present_test() == 2 ? " (test: the TV filled green)"
+                              : "");
     return true;
 }
 
@@ -2020,16 +2093,27 @@ bool present_tv() {
     w.pImageInfo = &ii;
     vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, nullptr);
     VkCommandBuffer cb = g_vk.cb();
+    if (present_test() == 2) {
+        const VkClearColorValue green{{0.0f, 1.0f, 0.0f, 1.0f}};
+        const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cb, g_tv.image, VK_IMAGE_LAYOUT_GENERAL, &green, 1, &all);
+    }
     VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     bi.renderPass = g_present.rp;
     bi.framebuffer = g_present.fbs[index];
     bi.renderArea = {{0, 0}, {g_vk.sc_width, g_vk.sc_height}};
+    VkClearValue magenta{};
+    magenta.color = VkClearColorValue{{1.0f, 0.0f, 1.0f, 1.0f}};
+    bi.clearValueCount = present_test() == 1 ? 1 : 0;
+    bi.pClearValues = &magenta;
     vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_present.pipe);
-    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_present.layout, 0, 1, &set, 0, nullptr);
-    VkBuffer buf = g_vk.frame().ring.buffer;
-    vkCmdBindVertexBuffers(cb, 0, 1, &buf, &off);
-    vkCmdDraw(cb, 3, 1, 0, 0);
+    if (present_test() != 1) {
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_present.pipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_present.layout, 0, 1, &set, 0, nullptr);
+        VkBuffer buf = g_vk.frame().ring.buffer;
+        vkCmdBindVertexBuffers(cb, 0, 1, &buf, &off);
+        vkCmdDraw(cb, 3, 1, 0, 0);
+    }
     vkCmdEndRenderPass(cb);
     vk_submit_frame();
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -2037,6 +2121,194 @@ bool present_tv() {
     pi.pSwapchains = &g_vk.swapchain;
     pi.pImageIndices = &index;
     return vk_ok("vkQueuePresentKHR", vkQueuePresentKHR(g_vk.queue, &pi));
+}
+
+// ---- drawn copies: a source image drawn over a whole colour target, scaled and between formats. vulkan4xenon blits
+// only one format to the same at the same size into 8_8_8_8 (command_buffer.c, drawn_blit); the TV scan-out and the
+// game's surface copies are scaled or convert, so they draw (on the test host too, which takes the same path).
+struct CopyPipe {
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+};
+struct CopyShared {
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkSampler linear = VK_NULL_HANDLE, nearest = VK_NULL_HANDLE;
+    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+    bool tried = false, ok = false;
+    std::map<VkFormat, CopyPipe> pipes;
+} g_copy;
+
+bool copy_setup() {
+    if (g_copy.tried) return g_copy.ok;
+    g_copy.tried = true;
+    VkDescriptorSetLayoutBinding b{};
+    b.binding = 0;
+    b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    b.descriptorCount = 1;
+    b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    li.bindingCount = 1;
+    li.pBindings = &b;
+    if (!vk_ok("vkCreateDescriptorSetLayout", vkCreateDescriptorSetLayout(g_vk.dev, &li, nullptr, &g_copy.dsl)))
+        return false;
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &g_copy.dsl;
+    if (!vk_ok("vkCreatePipelineLayout", vkCreatePipelineLayout(g_vk.dev, &pli, nullptr, &g_copy.layout)))
+        return false;
+    VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    si.maxLod = 0.25f;
+    si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+    if (!vk_ok("vkCreateSampler", vkCreateSampler(g_vk.dev, &si, nullptr, &g_copy.linear))) return false;
+    si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+    if (!vk_ok("vkCreateSampler", vkCreateSampler(g_vk.dev, &si, nullptr, &g_copy.nearest))) return false;
+    g_copy.vs = module_from(kPresent_vert, sizeof kPresent_vert);
+    g_copy.fs = module_from(kPresent_frag, sizeof kPresent_frag);
+    g_copy.ok = g_copy.vs && g_copy.fs;
+    return g_copy.ok;
+}
+
+// the render pass and pipeline drawing into a target of this format (a refusal is kept: logged once)
+const CopyPipe* copy_pipe(VkFormat format) {
+    auto it = g_copy.pipes.find(format);
+    if (it != g_copy.pipes.end()) return it->second.pipe ? &it->second : nullptr;
+    CopyPipe& p = g_copy.pipes[format];
+    VkAttachmentDescription at{};
+    at.format = format;
+    at.samples = VK_SAMPLE_COUNT_1_BIT;
+    at.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // all of it is drawn
+    at.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    at.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    at.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    at.initialLayout = at.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_GENERAL};
+    VkSubpassDescription sp{};
+    sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sp.colorAttachmentCount = 1;
+    sp.pColorAttachments = &ref;
+    VkRenderPassCreateInfo rci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    rci.attachmentCount = 1;
+    rci.pAttachments = &at;
+    rci.subpassCount = 1;
+    rci.pSubpasses = &sp;
+    if (!vk_ok("vkCreateRenderPass (copy)", vkCreateRenderPass(g_vk.dev, &rci, nullptr, &p.rp))) {
+        p.rp = VK_NULL_HANDLE;
+        return nullptr;
+    }
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = g_copy.vs;
+    stages[0].pName = "main";
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = g_copy.fs;
+    stages[1].pName = "main";
+    VkVertexInputBindingDescription vb{0, 32, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription va[2] = {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+                                               {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16}};
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vi.vertexBindingDescriptionCount = 1;
+    vi.pVertexBindingDescriptions = &vb;
+    vi.vertexAttributeDescriptionCount = 2;
+    vi.pVertexAttributeDescriptions = va;
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vps.viewportCount = 1;
+    vps.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendAttachmentState cb{};
+    cb.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo bs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    bs.attachmentCount = 1;
+    bs.pAttachments = &cb;
+    const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dy.dynamicStateCount = 2;
+    dy.pDynamicStates = dyn;
+    VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    ci.stageCount = 2;
+    ci.pStages = stages;
+    ci.pVertexInputState = &vi;
+    ci.pInputAssemblyState = &ia;
+    ci.pViewportState = &vps;
+    ci.pRasterizationState = &rs;
+    ci.pMultisampleState = &ms;
+    ci.pDepthStencilState = &ds;
+    ci.pColorBlendState = &bs;
+    ci.pDynamicState = &dy;
+    ci.layout = g_copy.layout;
+    ci.renderPass = p.rp;
+    if (!vk_ok("vkCreateGraphicsPipelines (copy)",
+               vkCreateGraphicsPipelines(g_vk.dev, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipe))) {
+        p.pipe = VK_NULL_HANDLE;
+        return nullptr;
+    }
+    LOG("[render] drawn copies into format %d ready", (int)format);
+    return &p;
+}
+
+// draws the top-left sw x sh of src over the whole of dst, a colour target; false where the device can't (depth)
+bool draw_copy(const Image& src, uint32_t sw, uint32_t sh, const Image& dst, bool linear) {
+    if (src.is_depth || dst.is_depth || !src.width || !src.height || !copy_setup()) return false;
+    const CopyPipe* cp = copy_pipe(dst.format);
+    if (!cp) return false;
+    FbKey fk{};
+    fk.rp = cp->rp;
+    fk.views[0] = dst.view;
+    fk.n = 1;
+    fk.w = dst.width;
+    fk.h = dst.height;
+    end_pass();
+    const VkFramebuffer fb = framebuffer(fk);
+    if (!fb) return false;
+    const float u = 2.0f * (float)sw / (float)src.width, v = 2.0f * (float)sh / (float)src.height;
+    const float tri[24] = {-1, -1, 0, 1, 0, 0, 0, 0, 3, -1, 0, 1, u, 0, 0, 0, -1, 3, 0, 1, 0, v, 0, 0};
+    make_room(sizeof tri + 16, 1, 0, 1);
+    g_sets_used++;
+    g_images_used++;
+    VkDeviceSize off;
+    uint8_t* vtx = ring_alloc(sizeof tri, 16, off);
+    if (!vtx) return false;
+    memcpy(vtx, tri, sizeof tri);
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = g_vk.frame().pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &g_copy.dsl;
+    VkDescriptorSet set;
+    if (!vk_ok("vkAllocateDescriptorSets", vkAllocateDescriptorSets(g_vk.dev, &ai, &set))) return false;
+    VkDescriptorImageInfo ii{linear ? g_copy.linear : g_copy.nearest, src.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = set;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &ii;
+    vkUpdateDescriptorSets(g_vk.dev, 1, &w, 0, nullptr);
+    VkCommandBuffer cb = g_vk.cb();
+    VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    bi.renderPass = cp->rp;
+    bi.framebuffer = fb;
+    bi.renderArea = {{0, 0}, {dst.width, dst.height}};
+    vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, cp->pipe);
+    const VkViewport vp{0, 0, (float)dst.width, (float)dst.height, 0, 1};
+    const VkRect2D sc{{0, 0}, {dst.width, dst.height}};
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_copy.layout, 0, 1, &set, 0, nullptr);
+    VkBuffer buf = g_vk.frame().ring.buffer;
+    vkCmdBindVertexBuffers(cb, 0, 1, &buf, &off);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cb);
+    return true;
 }
 
 bool init() {
@@ -2073,7 +2345,11 @@ bool renderer_on() {
     if (on < 0) {
 #ifdef __XSDK__
         on = !switches::on("BOTW360_NO_RENDER");
-        g_cfg.every = 1;
+        // test runs: BOTW360_RENDER_EVERY=<n> draws one frame in n, as on the test host (in Xenia, whose GPU
+        // emulation of the frames' memory traffic takes far longer than the console's GPU, the game then reaches
+        // its later scenes in minutes); the console draws every frame
+        const char* e = switches::get("BOTW360_RENDER_EVERY");
+        g_cfg.every = e ? (uint32_t)atoi(e) : 1;
         g_async = !switches::on("BOTW360_SYNC_SHADERS");
 #else
         on = switches::on("BOTW360_RENDER");
@@ -2085,8 +2361,13 @@ bool renderer_on() {
         }
 #endif
         if (!g_cfg.every) g_cfg.every = 1;
+        // the console saves frames only when asked (a readback is ~0.35 s of write-combined reads a 720p frame)
         const char* dd = switches::get("BOTW360_RENDER_DUMP");
+#ifdef __XSDK__
+        g_cfg.dump_every = dd ? (uint32_t)atoi(dd) : 0;
+#else
         g_cfg.dump_every = dd ? (uint32_t)atoi(dd) : 1;
+#endif
         g_cfg.dump_dir = g_user_root + "/frames";
         g_spirv_dump = on && switches::on("BOTW360_SPIRV_DUMP");
         g_trace = on && switches::on("BOTW360_RENDER_TRACE");
@@ -2198,7 +2479,8 @@ void on_copy_surface(uint32_t p, uint32_t n) {
     Surface* dst = surface_get(daddr, depth ? src->format : dfmt, dpitch, dheight, rd(18), depth);
     if (!dst || dst == src) return;
     end_pass();
-    blit(src->img, src->img.width, src->img.height, dst->img, dst->img.width, dst->img.height, true);
+    if (!draw_copy(src->img, src->img.width, src->img.height, dst->img, true))
+        blit(src->img, src->img.width, src->img.height, dst->img, dst->img.width, dst->img.height, true);
     barrier_all(g_vk.cb());
     dst->last_drawn = ++g_draw_seq;
     st.copies++;
@@ -2231,7 +2513,8 @@ void on_scanout(uint32_t p, uint32_t n) {
     end_pass();
     ensure_tv();
     const uint32_t w = mem::r32(p + 4), h = mem::r32(p + 8);
-    blit(s->img, std::min(w, s->img.width), std::min(h, s->img.height), g_tv, 1280, 720, true);
+    if (!draw_copy(s->img, std::min(w, s->img.width), std::min(h, s->img.height), g_tv, true))
+        blit(s->img, std::min(w, s->img.width), std::min(h, s->img.height), g_tv, 1280, 720, true);
     barrier_all(g_vk.cb());
     st.scanouts++;
 }
@@ -2292,6 +2575,49 @@ static void report_now() {
     textures_report();
 }
 
+namespace {
+std::atomic<uint64_t> g_ft[FT_COUNT];
+uint64_t g_ft_last_swap = 0;
+uint64_t g_ft_frames = 0;
+}  // namespace
+
+bool frame_times_on() {
+    static const uint32_t every =
+        switches::get("BOTW360_FRAME_TIMES") ? (uint32_t)atoi(switches::get("BOTW360_FRAME_TIMES")) : 0;
+    return every != 0;
+}
+
+uint64_t frame_time_now_us() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+void frame_time_add(FrameTime kind, uint64_t us) { g_ft[kind] += us; }
+
+// the swap's line: the time since the swap before, split into the waits counted above and the rest (the GPU
+// thread's own work: the command stream, the renderer, shader and texture preparation done in line)
+static void frame_times_log(uint64_t present_us, uint64_t submit_us, uint64_t draws, uint64_t waiting) {
+    static const uint32_t every = (uint32_t)atoi(switches::get("BOTW360_FRAME_TIMES"));
+    const uint64_t now = frame_time_now_us();
+    g_ft[FT_PRESENT] += present_us;
+    g_ft[FT_SUBMIT] += submit_us;
+    g_ft_frames++;
+    if (g_ft_frames % every) return;
+    uint64_t v[FT_COUNT], waits = 0;
+    for (int i = 0; i < FT_COUNT; i++) waits += v[i] = g_ft[i].exchange(0);
+    const uint64_t span = g_ft_last_swap ? now - g_ft_last_swap : 0;
+    g_ft_last_swap = now;
+    const auto ms = [](uint64_t us) { return (double)us / 1000.0; };
+    LOG("[frames] %llu swaps to %llu: %.1f ms a swap; a swap's waits: commands %.1f, reg_mem %.1f, semaphore %.1f, "
+        "flip %.1f, present %.1f, submit %.1f, fence %.1f, flushes %.1f; the rest %.1f; last frame %llu draws, %llu "
+        "waiting on shaders",
+        (unsigned long long)every, (unsigned long long)g_swaps, ms(span) / every, ms(v[FT_IDLE]) / every,
+        ms(v[FT_REG_MEM]) / every, ms(v[FT_SEM]) / every, ms(v[FT_FLIP]) / every, ms(v[FT_PRESENT]) / every,
+        ms(v[FT_SUBMIT]) / every, ms(v[FT_FENCE]) / every, ms(v[FT_FLUSH]) / every,
+        span > waits ? ms(span - waits) / every : 0.0, (unsigned long long)draws, (unsigned long long)waiting);
+}
+
 void on_swap() {
     g_swaps++;
     if (!renderer_on()) return;
@@ -2299,9 +2625,11 @@ void on_swap() {
     if (g_recording && g_ready) {
         end_pass();
         g_drawn_frames++;
+        const uint64_t tp = frame_times_on() ? frame_time_now_us() : 0;
         if (g_cfg.console) present_tv();
+        const uint64_t present_us = tp ? frame_time_now_us() - tp : 0;
         bool dumped = false;
-        if (g_tv.image && !g_cfg.console && g_dump_frame) {
+        if (g_tv.image && g_dump_frame) {
             dumped = true;
             mkdir(g_cfg.dump_dir.c_str(), 0755);
             char path[512];
@@ -2309,7 +2637,9 @@ void on_swap() {
             png_dump_later(g_tv, path);
             if (g_trace) trace_surfaces();
         }
+        const uint64_t ts = tp ? frame_time_now_us() : 0;
         vk_submit_frame();
+        if (tp) frame_times_log(present_us, frame_time_now_us() - ts, st.draws, st.waiting);
         if (dumped) vk_wait_idle();  // the test host: written now, not when this frame's slot comes round again
         g_frame_id++;
         if (g_frame_id % 64 == 0) textures_trim(g_frame_id);

@@ -27,7 +27,35 @@ Read this first. docs/ARCHITECTURE.md explains the design; docs/BUILDING.md has 
 - Not seen on hardware yet: the code cache (`code.pak`), the pager and its swap file, the audio thread and the FATX
   name mapping.
 
-## The staged candidate (2026-12-17, third)
+## The fourth candidate (2026-12-17, late)
+
+Copied to the user's `E:\Apps\botw360` by `tools/xsdk/stage.py`. default.xex (image 0x82000000-0x8B930000) and
+code.pak come from the same build and match it by MD5. The packs and the shader cache are the third candidate's and
+check out.
+
+- The third candidate's console log, still on the stick, stops at 10.9 s. MEM2's heap had no 4 MB left for GX2Init's
+  command pool (`GX2Init: command pool 00000000`): GX2Init's argument list was read byte-swapped, so the game's own
+  pool was missed. Fixed in gx2_core.cpp. In Xenia the pool is now the game's (40003c80).
+- That log also has `malloc: NtAllocateVirtualMemory(4-36 MB) failed: 0xC0000017` lines between 1 and 8 s, and a
+  752 MB MEM2 heap (Xenia gives 768 MB). Xenia doesn't model the console's address space, so read these lines first
+  in the next log.
+- Also new since the third:
+  - big-endian fixes in betype.h, prelude.h, cemu.h and spirv.cpp's pack_string;
+  - refused textures drawn with stand-ins, sampler fallbacks, R11G11B10F sampled through a wider format;
+  - render-pass stand-ins;
+  - the pad script holding each step for two swaps.
+- New switches, off by default: `BOTW360_FRAME_TIMES=<n>` (where each swap's time goes), `BOTW360_PRESENT_TEST=1|2`,
+  `BOTW360_RENDER_EVERY=<n>`.
+
+## Xenia (docs/XENIA.md)
+
+- A new game reaches control in the Shrine of Resurrection, the first `game_data.sav`, at 343 s with
+  `BOTW360_RENDER_EVERY=10` (run36). The host takes 138.8 s; both get there near frame 3,700.
+- In Xenia, none of the game's own draws show: the TV and every surface read back as zero. The renderer's own present
+  and copy draws do show (`BOTW360_PRESENT_TEST`). Whether the console draws the game is the open question for the
+  fourth candidate's test.
+
+## The third candidate (2026-12-17)
 
 `out/stage/botw360` (13.79 GB, 584 files) is the folder to copy to the USB drive as `botw360`. It is copied to the
 user's `E:\Apps\botw360` (default.xex and code.pak checked by SHA-256, the shader folder file by file):
@@ -98,7 +126,8 @@ Things to look for in default.log:
 
 ## Next
 
-1. Hardware: the user's boot test of the staged candidate. Read default.log against the list above.
+1. Hardware: the user's boot test of the fourth candidate. Read default.log against the list above. Check that it
+   gets past 11 s, then the `malloc ... failed` lines, then `[render] frame N drawn` and whether the TV shows the game.
 2. The renderer's blurred title scene: why the classification pass (draw before the class passes, ps 37906000,
    `p_8164048942c0707e`) writes 4/255 for every pixel. It reads the 8_8 G-buffer target 0BCCF000 with channel
    selects (R, R, R, 1); look at what the G-buffer draws write into it and at the class shader's inputs.

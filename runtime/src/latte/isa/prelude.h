@@ -20,7 +20,13 @@ typedef int64_t sint64;
 #include <stddef.h>
 #include <type_traits>
 #include <span>
-inline uint32 _swapEndianU32(uint32 v) { return __builtin_bswap32(v); }
+// guest memory (big-endian) <-> host value: a no-op on the big-endian 360 (Cemu only ran on little-endian hosts)
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define LATTE_HOST_BE 1
+#else
+#define LATTE_HOST_BE 0
+#endif
+inline uint32 _swapEndianU32(uint32 v) { return LATTE_HOST_BE ? v : __builtin_bswap32(v); }
 #define DEFINE_ENUM_FLAG_OPERATORS(T)                                                                                 \
     inline T operator|(T a, T b) { return (T)((std::underlying_type_t<T>)a | (std::underlying_type_t<T>)b); }         \
     inline T operator&(T a, T b) { return (T)((std::underlying_type_t<T>)a & (std::underlying_type_t<T>)b); }         \

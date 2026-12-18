@@ -25,7 +25,7 @@ namespace {
 using Latte::E_GX2SURFFMT;
 using Latte::E_HWFMT;
 
-enum Conv : uint8_t { CONV_COPY, CONV_1555_TO_A1R5G5B5, CONV_4444_TO_R4G4B4A4, CONV_NONE };
+enum Conv : uint8_t { CONV_COPY, CONV_1555_TO_A1R5G5B5, CONV_4444_TO_R4G4B4A4, CONV_R11G11B10F_TO_RGBA16F, CONV_NONE };
 
 struct TexFormat {
     VkFormat vk = VK_FORMAT_UNDEFINED;
@@ -34,6 +34,19 @@ struct TexFormat {
     bool block = false;
     Conv conv = CONV_COPY;
 };
+
+// whether the device samples images of this format (vulkan4xenon lists what Xenos fetches: no 11:11:10 float)
+bool sampled_format(VkFormat vk) {
+    static std::map<VkFormat, bool> known;
+    auto it = known.find(vk);
+    if (it != known.end()) return it->second;
+    VkFormatProperties p{};
+    vkGetPhysicalDeviceFormatProperties(g_vk.pdev, vk, &p);
+    const bool ok = (p.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+    if (!ok) LOG("[render] the device doesn't sample format %d: converted at upload where a wider one holds it", (int)vk);
+    known[vk] = ok;
+    return ok;
+}
 
 bool texture_format(uint32_t gx2, TexFormat& f) {
     const uint32_t hw = gx2 & 0x3F;
@@ -70,6 +83,11 @@ bool texture_format(uint32_t gx2, TexFormat& f) {
         case E_HWFMT::HWFMT_BC4: f = {sgn ? VK_FORMAT_BC4_SNORM_BLOCK : VK_FORMAT_BC4_UNORM_BLOCK, 8, 0, true}; break;
         case E_HWFMT::HWFMT_BC5: f = {sgn ? VK_FORMAT_BC5_SNORM_BLOCK : VK_FORMAT_BC5_UNORM_BLOCK, 16, 0, true}; break;
         default: return false;
+    }
+    // 11:11:10 floats as halves where the device has no such texture (exact: the same exponents)
+    if (f.vk == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && !sampled_format(f.vk)) {
+        f.vk = VK_FORMAT_R16G16B16A16_SFLOAT;
+        f.conv = CONV_R11G11B10F_TO_RGBA16F;
     }
     return true;
 }
@@ -149,6 +167,21 @@ void untile(const TexDesc& t, const TexFormat& tf, uint32_t level, uint32_t slic
                 std::swap(p[i + 1], p[i + 2]);
             }
     }
+    if (tf.conv == CONV_R11G11B10F_TO_RGBA16F) {
+        // R in bits 0-10 and G in 11-21 (5-bit exponent, 6-bit mantissa), B in 22-31 (5 and 5): shifted, each is the
+        // half with the same exponent and mantissa; alpha 1
+        std::vector<uint8_t> wide(out.data.size() * 2);
+        const uint32_t* s = (const uint32_t*)out.data.data();
+        uint16_t* h = (uint16_t*)wide.data();
+        for (size_t i = 0, n = out.data.size() / 4; i < n; i++) {
+            const uint32_t v = s[i];
+            h[4 * i] = (uint16_t)((v & 0x7FF) << 4);
+            h[4 * i + 1] = (uint16_t)((v >> 11 & 0x7FF) << 4);
+            h[4 * i + 2] = (uint16_t)((v >> 22 & 0x3FF) << 5);
+            h[4 * i + 3] = 0x3C00;
+        }
+        out.data.swap(wide);
+    }
     if (tf.conv == CONV_1555_TO_A1R5G5B5 || tf.conv == CONV_4444_TO_R4G4B4A4) {
         uint16_t* p = (uint16_t*)out.data.data();
         const size_t n = out.data.size() / 2;
@@ -189,6 +222,7 @@ struct Texture {
     TexFormat tf;
     uint64_t hash = 0, checked_frame = 0, last_used = 0;
     std::map<uint64_t, VkImageView> views;
+    bool refused = false;  // the device can't make its image (vulkan4xenon: 2D arrays): a stand-in, not a retry a frame
 };
 std::unordered_map<uint64_t, Texture> g_textures;
 std::unordered_map<uint64_t, Surface> g_surfaces;
@@ -465,8 +499,26 @@ VkSampler sampler_get(const uint32_t* w, bool shadow) {
         ci.compareEnable = VK_TRUE;
         ci.compareOp = (VkCompareOp)(w0 >> 26 & 7);  // NEVER..ALWAYS in Vulkan's order
     }
+    // vulkan4xenon's limits, given up one at a time: comparisons of nearest samples only (Xenos filters no
+    // comparisons), and borders of transparent black or opaque white (black's colour with alpha 0 is nearest)
     VkSampler s = VK_NULL_HANDLE;
-    vk_ok("vkCreateSampler", vkCreateSampler(g_vk.dev, &ci, nullptr, &s));
+    while (vkCreateSampler(g_vk.dev, &ci, nullptr, &s) != VK_SUCCESS) {
+        s = VK_NULL_HANDLE;
+        static bool told_filter, told_border;
+        if (shadow && (ci.magFilter != VK_FILTER_NEAREST || ci.minFilter != VK_FILTER_NEAREST)) {
+            if (!told_filter) LOG("[render] linear comparison samplers refused: nearest ones instead");
+            told_filter = true;
+            ci.magFilter = ci.minFilter = VK_FILTER_NEAREST;
+            ci.anisotropyEnable = VK_FALSE;
+        } else if (ci.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK) {
+            if (!told_border) LOG("[render] opaque black borders refused: transparent black instead (alpha 0 there)");
+            told_border = true;
+            ci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+        } else {
+            LOG("[render] vkCreateSampler refused sampler words %08x %08x %08x", w[0], w[1], w[2]);
+            break;
+        }
+    }
     g_samplers[key] = s;
     return s;
 }
@@ -530,13 +582,24 @@ VkImageView texture_view(const TexDesc& t, bool shadow, uint64_t frame, uint64_t
     const uint64_t key = desc_key(t);
     Texture& tx = g_textures[key];
     tx.last_used = frame;
+    const bool cube = t.dim == Latte::E_DIM::DIM_CUBEMAP, is3d = t.dim == Latte::E_DIM::DIM_3D,
+               array = view_type(t) == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    if (tx.refused) return dummy_view(cube, is3d, array);
     if (!tx.img.image || tx.checked_frame != frame) {
         const uint64_t h = fingerprint(t);
         if (!tx.img.image || h != tx.hash) {
             if (tx.img.image) g_tex_stats.reloads++;
             tx.tf = tf;
             tx.hash = h;
-            if (!upload(tx, t)) return dummy_view(false, false, false);
+            if (!upload(tx, t)) {
+                if (!tx.img.image) {
+                    tx.refused = true;
+                    g_tex_stats.unsupported++;
+                    LOG("[render] texture %08x %ux%ux%u dim %u format %03x: no image for it; drawn with a stand-in",
+                        t.addr, t.width, t.height, t.depth, (unsigned)t.dim, t.format);
+                }
+                return dummy_view(cube, is3d, array);
+            }
         }
         tx.checked_frame = frame;
     }
@@ -547,7 +610,6 @@ VkImageView texture_view(const TexDesc& t, bool shadow, uint64_t frame, uint64_t
     auto v = tx.views.find(vkey);
     if (v == tx.views.end()) {
         const VkImageViewType vt = view_type(t);
-        const bool is3d = t.dim == Latte::E_DIM::DIM_3D;
         uint32_t layers = is3d ? 1 : t.num_slices, first = is3d ? 0 : t.first_slice;
         if (vt == VK_IMAGE_VIEW_TYPE_CUBE) {
             first = 0;

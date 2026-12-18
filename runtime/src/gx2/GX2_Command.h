@@ -103,7 +103,9 @@ inline void gx2WriteGather_submit_(uint32* writePtr, const T0& a0) {
 
 template <typename T0, typename T1, typename... Targs>
 inline void gx2WriteGather_submit_(uint32* writePtr, const T0& a0, const T1& a1, const Targs&... rest) {
-    uint64 pair = (uint64)gx2CmdWordToBE(a0) | ((uint64)gx2CmdWordToBE(a1) << 32);
+    // two words in one store: a0 first in memory on either host (packed LE-style, the 360 had them swapped)
+    uint64 pair = LATTE_HOST_BE ? ((uint64)gx2CmdWordToBE(a0) << 32) | (uint64)gx2CmdWordToBE(a1)
+                                : (uint64)gx2CmdWordToBE(a0) | ((uint64)gx2CmdWordToBE(a1) << 32);
     memcpy(writePtr, &pair, 8);
     gx2WriteGather_submit_(writePtr + 2, rest...);
 }

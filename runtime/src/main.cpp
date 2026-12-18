@@ -75,6 +75,9 @@ int botw360_main(int argc, char** argv) {
         else if (a == "--seconds" && i + 1 < argc) g_run_seconds = atoi(argv[++i]);
     }
     LOG("game %s, user %s", g_game_root.c_str(), g_user_root.c_str());
+    // the same through botw360.ini, for runs without a command line (the console, Xenia)
+    if (const char* s = switches::get("BOTW360_SECONDS")) g_run_seconds = atoi(s);
+    if (switches::on("BOTW360_TRACE_HLE")) g_trace_hle = 1;
 #if !defined(__XSDK__)
     struct sigaction sa = {};
     sa.sa_sigaction = on_fault;

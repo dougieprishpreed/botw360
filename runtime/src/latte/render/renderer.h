@@ -17,4 +17,20 @@ void on_surface_sync(uint32_t p, uint32_t n);  // GX2Invalidate's cache actions 
 void on_scanout(uint32_t p, uint32_t n);
 void on_swap();
 void renderer_report();
+
+// BOTW360_FRAME_TIMES=<n>: every n-th swap logs where the GPU thread's time went since the swap before
+enum FrameTime {
+    FT_IDLE,     // waiting for the CPU's command buffers
+    FT_REG_MEM,  // WAIT_REG_MEM on memory the CPU or GPU writes
+    FT_SEM,      // MEM_SEMAPHORE waits
+    FT_FLIP,     // WAIT_FOR_FLIP
+    FT_PRESENT,  // the TV image to the display (the console waits there for a free front buffer)
+    FT_SUBMIT,   // vkQueueSubmit of the frame
+    FT_FENCE,    // the frame slot's fence from kFrames ago, at frame begin
+    FT_FLUSH,    // mid-frame flushes that wait for the GPU (readbacks)
+    FT_COUNT
+};
+bool frame_times_on();
+void frame_time_add(FrameTime kind, uint64_t us);
+uint64_t frame_time_now_us();
 }  // namespace latte::render

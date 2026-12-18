@@ -11,6 +11,7 @@
 #include "../log.h"
 #include "../platform.h"
 #include "../switches.h"
+#include "../latte/latte.h"
 #include "ppc.h"
 
 namespace input {
@@ -20,12 +21,17 @@ PadState g_pad;
 
 // BOTW360_PAD_SCRIPT (test runs): "12:A;12.3:;20:PLUS;20.3:;30:LY=1;34:" holds each state from its time (seconds since
 // start) until the next. Buttons by name joined with '+', sticks as LX/LY/RX/RY=value; an empty state releases all.
+// Each state lasts at least kStepFrames swaps, so a short press still reaches a game that polls the pad once a slow
+// frame (a later step then starts that much late).
 struct Step {
     double t;
     PadState s;
 };
 std::vector<Step> g_script;
 std::once_flag g_script_once;
+constexpr uint64_t kStepFrames = 2;
+size_t g_step = 0;               // the steps before it have been shown; g_script[g_step - 1] is the state
+uint64_t g_step_frame = 0;       // the swap count when it began
 
 uint32_t button(const std::string& n) {
     static const struct { const char* n; uint32_t b; } names[] = {
@@ -91,10 +97,14 @@ PadState gamepad() {
     std::call_once(g_script_once, parse_script);
     if (!g_script.empty()) {
         const double t = seconds();
-        PadState s;
-        for (const Step& st : g_script)
-            if (st.t <= t) s = st.s;
-        return s;
+        const uint64_t frame = latte::frames();
+        std::lock_guard<std::mutex> l(g_lock);
+        while (g_step < g_script.size() && g_script[g_step].t <= t &&
+               (g_step == 0 || frame - g_step_frame >= kStepFrames)) {
+            g_step++;
+            g_step_frame = frame;
+        }
+        return g_step ? g_script[g_step - 1].s : PadState();
     }
     PadState s;
     if (plat::pad_read(&s.buttons, &s.lx, &s.ly, &s.rx, &s.ry)) {

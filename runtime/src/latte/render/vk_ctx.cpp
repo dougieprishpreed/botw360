@@ -11,6 +11,7 @@
 #include <zlib.h>
 
 #include "../../log.h"
+#include "renderer.h"
 
 namespace latte::render {
 Ctx g_vk;
@@ -247,7 +248,9 @@ void vk_begin_frame() {
     Frame& f = g_vk.frame();
     if (f.recording) return;
     if (f.submitted) {
+        const uint64_t t0 = frame_times_on() ? frame_time_now_us() : 0;
         vkWaitForFences(g_vk.dev, 1, &f.fence, VK_TRUE, UINT64_MAX);
+        if (t0) frame_time_add(FT_FENCE, frame_time_now_us() - t0);
         vkResetFences(g_vk.dev, 1, &f.fence);
         f.submitted = false;
         frame_done(f);
@@ -280,8 +283,10 @@ void vk_flush_wait() {
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &f.cb;
+    const uint64_t t0 = frame_times_on() ? frame_time_now_us() : 0;
     vk_ok("vkQueueSubmit", vkQueueSubmit(g_vk.queue, 1, &si, f.fence));
     vkWaitForFences(g_vk.dev, 1, &f.fence, VK_TRUE, UINT64_MAX);
+    if (t0) frame_time_add(FT_FLUSH, frame_time_now_us() - t0);
     vkResetFences(g_vk.dev, 1, &f.fence);
     frame_done(f);
     vkResetDescriptorPool(g_vk.dev, f.pool, 0);

@@ -117,6 +117,10 @@ void host_main_loop() {
             last_frames = f;
         }
         if (s % 30 == 0) mem::log_regions("periodic");
+        // BOTW360_THREAD_DUMP=<seconds>: every guest thread's state that often (what a stalled boot waits on)
+        static const int dump_every =
+            switches::get("BOTW360_THREAD_DUMP") ? atoi(switches::get("BOTW360_THREAD_DUMP")) : 0;
+        if (dump_every > 0 && s % dump_every == 0) threads::dump(false);
         if (s % 30 == 0) {
             latte::render::census_report();
             latte::render::renderer_report();

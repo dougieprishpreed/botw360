@@ -140,12 +140,18 @@ void Module::member_decorate(uint32_t type, uint32_t member, uint32_t decoration
     w.insert(w.end(), args.begin(), args.end());
     emit(decorations_, OpMemberDecorate, w);
 }
+// A SPIR-V literal string: four bytes a word, the first in the low byte, NUL-ended and zero-padded. Packed byte by
+// byte, not with memcpy: the big-endian 360 had every word reversed (garbled names and, as the module's words
+// differed, shader hashes that matched none of the test host's precompiled cache, 2026-12-17).
+static void pack_string(std::vector<uint32_t>& w, const char* s, size_t n) {
+    const size_t at = w.size();
+    w.resize(at + n / 4 + 1, 0);
+    for (size_t i = 0; i < n; i++) w[at + i / 4] |= (uint32_t)(uint8_t)s[i] << (8 * (i % 4));
+}
+
 void Module::name(uint32_t target, const std::string& n) {
     std::vector<uint32_t> w = {target};
-    const size_t words = n.size() / 4 + 1;
-    const size_t at = w.size();
-    w.resize(at + words, 0);
-    memcpy(&w[at], n.data(), n.size());
+    pack_string(w, n.data(), n.size());
     emit(names_, OpName, w);
 }
 
@@ -187,9 +193,7 @@ std::vector<uint32_t> Module::finish() {
     {
         std::vector<uint32_t> w = {glsl_};
         const char* s = "GLSL.std.450";
-        const size_t at = w.size();
-        w.resize(at + 4, 0);
-        memcpy(&w[at], s, strlen(s));
+        pack_string(w, s, strlen(s));
         emit(out, OpExtInstImport, w);
     }
     emit(out, OpMemoryModel, {0, 1});  // Logical, GLSL450

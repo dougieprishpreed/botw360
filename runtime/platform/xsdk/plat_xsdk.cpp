@@ -15,6 +15,7 @@
 #include "../../src/input/input.h"
 #include "../../src/mem.h"
 #include "../../src/pager.h"
+#include "../../src/switches.h"
 
 #include <pthread.h>
 
@@ -421,7 +422,31 @@ uint64_t host_free_bytes() {
     return (uint64_t)st.title.available_pages << 12;
 }
 
+// BOTW360_COMMIT_ALL=1 (botw360.ini): every guest region committed now, no fault handler and no pager. For emulators
+// that don't hand guest access faults to the title's handler (Xenia), where the PC's memory makes it affordable; the
+// console can't commit 1.3 GB.
+bool commit_all() {
+    const struct { uint32_t addr, size; bool large; } r[3] = {
+        {kLow, kLowSize, s_large[0]}, {kMid, kMidSize, s_large[1]}, {kHeap, s_heap_size, s_large[2]}};
+    for (const auto& x : r) {
+        if (!x.size) continue;
+        void* base = (void*)(uintptr_t)x.addr;
+        uint32_t size = x.size;
+        const NTSTATUS st =
+            NtAllocateVirtualMemory(&base, &size, MEM_COMMIT | (x.large ? MEM_LARGE_PAGES : 0u), PAGE_READWRITE, 0);
+        xsdk_log_write("[mem] committed %08X +%u MB: 0x%08X", (unsigned)x.addr, (unsigned)(x.size >> 20), (unsigned)st);
+        if (!NT_SUCCESS(st)) return false;
+        __atomic_fetch_add(&s_demand_commits, x.size / kChunk, __ATOMIC_RELAXED);
+    }
+    return true;
+}
+
 void install_fault_handler() {
+    if (switches::on("BOTW360_COMMIT_ALL")) {
+        xsdk_log_write("[fault] BOTW360_COMMIT_ALL: guest memory committed up front %s, no fault handler",
+                       commit_all() ? "(all of it)" : "FAILED");
+        return;
+    }
     HANDLE kernel = 0;
     void* set = nullptr;
     const uint32_t err = XexGetModuleHandle("xboxkrnl.exe", &kernel);
