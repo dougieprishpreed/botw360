@@ -162,7 +162,8 @@ uint8_t* Ring::alloc(VkDeviceSize n, VkDeviceSize align, VkDeviceSize& offset) {
     return map + at;
 }
 
-bool vk_open(bool display, VkDeviceSize ring_bytes) {
+namespace {
+bool vk_open_parts(bool display, VkDeviceSize ring_bytes) {
     const char* inst_ext[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_DISPLAY_EXTENSION_NAME};
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "botw360";
@@ -227,6 +228,37 @@ bool vk_open(bool display, VkDeviceSize ring_bytes) {
     return true;
 }
 
+// A start that failed part way: what it made goes, the device last. On the console vkDestroyDevice closes xsdk's GPU,
+// so the status screen can open it again (a second xsdk_gpu_open while vulkan4xenon held it ended the fifth console
+// candidate with an assertion).
+void vk_abandon() {
+    if (g_vk.dev) {
+        vkDeviceWaitIdle(g_vk.dev);
+        if (g_vk.swapchain) vkDestroySwapchainKHR(g_vk.dev, g_vk.swapchain, nullptr);
+        for (Frame& f : g_vk.frames) {
+            if (f.ring.map) vkUnmapMemory(g_vk.dev, f.ring.memory);
+            if (f.ring.buffer) vkDestroyBuffer(g_vk.dev, f.ring.buffer, nullptr);
+            if (f.ring.memory) vkFreeMemory(g_vk.dev, f.ring.memory, nullptr);
+            if (f.pool) vkDestroyDescriptorPool(g_vk.dev, f.pool, nullptr);
+            if (f.fence) vkDestroyFence(g_vk.dev, f.fence, nullptr);
+        }
+        if (g_vk.cmd_pool) vkDestroyCommandPool(g_vk.dev, g_vk.cmd_pool, nullptr);
+        vkDestroyDevice(g_vk.dev, nullptr);
+    }
+    if (g_vk.instance) {
+        if (g_vk.surface) vkDestroySurfaceKHR(g_vk.instance, g_vk.surface, nullptr);
+        vkDestroyInstance(g_vk.instance, nullptr);
+    }
+    g_vk = Ctx();
+}
+}  // namespace
+
+bool vk_open(bool display, VkDeviceSize ring_bytes) {
+    if (vk_open_parts(display, ring_bytes)) return true;
+    vk_abandon();
+    return false;
+}
+
 namespace {
 // once the frame's commands have run
 void frame_done(Frame& f) {
@@ -236,11 +268,14 @@ void frame_done(Frame& f) {
         vkDestroyImage(g_vk.dev, img.image, nullptr);
         vkFreeMemory(g_vk.dev, img.memory, nullptr);
         g_vk.image_bytes -= img.bytes;
+        g_vk.image_bytes_dying -= img.bytes;
         g_vk.image_count--;
     }
     f.dead_images.clear();
     for (VkFramebuffer fb : f.dead_framebuffers) vkDestroyFramebuffer(g_vk.dev, fb, nullptr);
     f.dead_framebuffers.clear();
+    for (VkImageView v : f.dead_views) vkDestroyImageView(g_vk.dev, v, nullptr);
+    f.dead_views.clear();
 }
 }  // namespace
 
@@ -335,7 +370,12 @@ bool image_create(Image& img, VkFormat format, uint32_t w, uint32_t h, uint32_t 
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (ai.memoryTypeIndex == UINT32_MAX) ai.memoryTypeIndex = memory_type(req.memoryTypeBits, 0);
-    if (!vk_ok("vkAllocateMemory (image)", vkAllocateMemory(g_vk.dev, &ai, nullptr, &img.memory))) {
+    if (vkAllocateMemory(g_vk.dev, &ai, nullptr, &img.memory) != VK_SUCCESS) {
+        // the image budget (textures.cpp) keeps this rare; the console's log takes one line in 64
+        if (g_vk.memory_failures++ % 64 == 0)
+            LOG("[render] no memory for a %ux%u image (%llu KB): %u such so far, %llu MB in images", w, h,
+                (unsigned long long)(req.size >> 10), g_vk.memory_failures,
+                (unsigned long long)(g_vk.image_bytes >> 20));
         vkDestroyImage(g_vk.dev, img.image, nullptr);
         img.image = VK_NULL_HANDLE;
         return false;
@@ -359,8 +399,15 @@ bool image_create(Image& img, VkFormat format, uint32_t w, uint32_t h, uint32_t 
 }
 
 void image_free_later(Image& img) {
-    if (img.image) g_vk.frame().dead_images.push_back(img);
+    if (img.image) {
+        g_vk.frame().dead_images.push_back(img);
+        g_vk.image_bytes_dying += img.bytes;
+    }
     img = Image();
+}
+
+void view_free_later(VkImageView view) {
+    if (view) g_vk.frame().dead_views.push_back(view);
 }
 
 VkImageView view_create(const Image& img, VkImageViewType type, VkFormat format, VkComponentMapping swz,

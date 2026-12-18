@@ -911,7 +911,6 @@ namespace snd_core
 		bool s_istStopRequested = false;
 		bool s_istRunning = false;
 		pthread_t s_istHostThread;
-		constexpr size_t kIstHostStackSize = 64u << 20; // guest call depth maps onto the host stack
 		constexpr uint32 kIstGuestStackSize = 0x10000;  // Cemu: 0x4000
 
 		void AXIst_ThreadEntry()
@@ -991,10 +990,11 @@ namespace snd_core
 		s_istStopRequested = false;
 		pthread_attr_t attr;
 		pthread_attr_init(&attr);
+		// guest call depth maps onto the host stack; 64 MB, the size it had, is more than the console's free memory
 #if TARGET_OS_IOS  // iOS port: see ios/src/vm_ios.cpp
-		pthread_attr_setstacksize(&attr, botw_ios_stack_size(kIstHostStackSize));
+		pthread_attr_setstacksize(&attr, botw_ios_stack_size(threads::host_stack_bytes()));
 #else
-		pthread_attr_setstacksize(&attr, kIstHostStackSize);
+		pthread_attr_setstacksize(&attr, threads::host_stack_bytes());
 #endif
 		int r = pthread_create(&s_istHostThread, &attr, [](void*) -> void* {
 			botw_set_thread_name("AX");

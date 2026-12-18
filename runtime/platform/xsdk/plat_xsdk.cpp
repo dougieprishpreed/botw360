@@ -10,6 +10,7 @@
 #include "../../src/platform.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../../src/input/input.h"
@@ -736,9 +737,11 @@ void state_lines(char (*out)[kTailChars * 2], uint32_t now, uint32_t start, uint
     pager::Snapshot p{};
     pager::snapshot(&p);
     const uint32_t stop = plat::s_stop_since, pump = s_pump_since;
-    snprintf(out[0], n, "%s s | last line %s s ago | free %u MB | pager %u MB (probation %u) ring %u swap %u",
+    uint32_t gpu_used = 0, gpu_pool = 0, gpu_out = 0;
+    (void)plat::gpu_memory(&gpu_used, &gpu_pool, &gpu_out);
+    snprintf(out[0], n, "%s s | last line %s s ago | free %u MB | pager %u MB (probation %u) ring %u swap %u | gpu %u/%u MB +%u",
              Tenths(now - start).s, Tenths(now - line_at).s, (unsigned)(plat::host_free_bytes() >> 20), p.resident_mb,
-             p.probation_mb, p.ring_mb, p.swap_mb);
+             p.probation_mb, p.ring_mb, p.swap_mb, gpu_used, gpu_pool, gpu_out);
     snprintf(out[1], n, "stop %s (%u, longest %u ms, late %u, broken %u) | out %u back %u, reclaims %u (%u empty), lock %s, evict %s",
              stop ? Tenths(now - stop).s : "-", (unsigned)plat::s_stops, (unsigned)plat::s_stop_max,
              (unsigned)plat::world_stop_late(), (unsigned)plat::s_stop_breaks, p.out, p.back, p.reclaims,
@@ -834,6 +837,29 @@ void display_release() {
     for (int i = 0; i < 400 && __atomic_load_n(&s_display_state, __ATOMIC_ACQUIRE) != 2; i++) (void)xsdk_thread_sleep(5);
 }
 void display_reclaim() { __atomic_store_n(&s_display_state, 3, __ATOMIC_RELEASE); }
+
+// The renderer's GPU memory in one piece (xsdk patch 0012), taken before the pager and the game spread over the rest of
+// memory: every GPU allocation is physically contiguous. In the fifth candidate the renderer started at 95 s with
+// about 50 MB free, which its two 24 MB upload rings took, and its swapchain then failed. BOTW360_GPU_POOL_MB sets the
+// pool (0: none).
+void gpu_reserve() {
+    constexpr uint32_t kDefaultMB = 96;
+    const char* v = switches::get("BOTW360_GPU_POOL_MB");
+    const uint32_t mb = v ? (uint32_t)atoi(v) : kDefaultMB;
+    if (!mb) return;
+    const NTSTATUS st = xsdk_gpu_pool(mb << 20);
+    xsdk_log_write("[gpu] pool of %u MB: %s (0x%08X); %u MB free after it", (unsigned)mb,
+                   NT_SUCCESS(st) ? "taken" : "NOT TAKEN", (unsigned)st, (unsigned)(host_free_bytes() >> 20));
+}
+bool gpu_memory(uint32_t* used_mb, uint32_t* pool_mb, uint32_t* out_mb) {
+    XsdkGpuPoolStats s;
+    xsdk_gpu_pool_stats(&s);
+    if (!s.bytes) return false;
+    *used_mb = s.used >> 20;
+    *pool_mb = s.bytes >> 20;
+    *out_mb = s.out_bytes >> 20;
+    return true;
+}
 
 void log_line(const char* line) {
     xsdk_log_write("%s", line);

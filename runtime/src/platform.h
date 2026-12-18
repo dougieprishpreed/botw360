@@ -64,4 +64,8 @@ void pad_rumble(bool on);
 // takes them back if the renderer couldn't start. The test host has no status screen.
 void display_release();
 void display_reclaim();
+// The console takes the renderer's GPU memory in one piece at the start, before the pager and the game spread over
+// the rest (BOTW360_GPU_POOL_MB). gpu_memory: that pool's use, false where there is none.
+void gpu_reserve();
+bool gpu_memory(uint32_t* used_mb, uint32_t* pool_mb, uint32_t* out_mb);  // out: from the kernel, past the pool
 }  // namespace plat

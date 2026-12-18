@@ -1,0 +1,211 @@
+botw360: a pool of write-combined GPU memory taken at the title's start (xsdk_gpu_pool). Every xsdk_gpu_alloc is one
+physically contiguous allocation, taken from whatever the kernel has free when it is asked. In the fifth console
+candidate the renderer started at 95 s, after the pager had handed the rest of memory to the game, and its swapchain
+buffer failed. The pool hands out best fit, a freed range joins its neighbours, and what the pool cannot hold comes
+from the kernel as before (counted in xsdk_gpu_pool_stats).
+
+diff --git a/include/xsdk/gpu.h b/include/xsdk/gpu.h
+index aaa521e..605a7a2 100644
+--- a/include/xsdk/gpu.h
++++ b/include/xsdk/gpu.h
+@@ -111,6 +111,16 @@ volatile uint32_t *xsdk_gpu_alloc(uint32_t size_bytes);
+ void xsdk_gpu_free(volatile uint32_t *memory);
+ // The address the GPU uses for memory from xsdk_gpu_alloc.
+ uint32_t xsdk_gpu_address(volatile const uint32_t *memory);
++// botw360: takes size_bytes of write-combined GPU memory in one piece now, for xsdk_gpu_alloc to hand out before it
++// asks the kernel. Each allocation is physically contiguous, and later on free memory may be left only in small pieces.
++NTSTATUS xsdk_gpu_pool(uint32_t size_bytes);
++typedef struct {
++	uint32_t bytes, used, peak, largest_free;
++	// allocations the pool had no room for, which came from the kernel: how many so far, and the bytes of those
++	// still allocated now (and at most)
++	uint32_t misses, out_bytes, out_peak;
++} XsdkGpuPoolStats;
++void xsdk_gpu_pool_stats(XsdkGpuPoolStats *stats);
+ // Packets recorded into GPU memory ahead of time, to run from the ring as often as wanted.
+ typedef struct {
+ 	volatile uint32_t *dwords;
+diff --git a/src/gpu.c b/src/gpu.c
+index 6aa272b..f2eb496 100644
+--- a/src/gpu.c
++++ b/src/gpu.c
+@@ -185,13 +185,156 @@ static void engines_shut_down(void)
+ {
+ }
+ 
++// botw360: GPU memory taken in one piece at the title's start (xsdk_gpu_pool), so that the write-combined allocations,
++// each physically contiguous, don't depend on memory being left in large pieces later on. What the pool can't hold
++// comes from the kernel, as before.
++enum { POOL_RANGES = 2048, POOL_PAGES_MAX = 0x2000 };
++typedef struct {
++	uint32_t at, pages;
++} PoolRange;
++static uint8_t *pool_base;
++static uint32_t pool_pages;
++static PoolRange pool_free[POOL_RANGES];      // by address, none touching another
++static uint32_t pool_free_count;
++static uint16_t pool_taken[POOL_PAGES_MAX];   // the pages of the allocation that starts at each page (0: none)
++static uint32_t pool_used, pool_peak, pool_misses;
++// the allocations from the kernel while there is a pool (address, pages), to count what is out of the pool now
++static PoolRange pool_out[POOL_RANGES];
++static uint32_t pool_out_count, pool_out_pages, pool_out_peak;
++static volatile uint32_t pool_lock;
++
++static void pool_enter(void)
++{
++	while (__atomic_exchange_n(&pool_lock, 1u, __ATOMIC_ACQUIRE))
++		(void)xsdk_thread_sleep(0);
++}
++
++static void pool_leave(void)
++{
++	__atomic_store_n(&pool_lock, 0u, __ATOMIC_RELEASE);
++}
++
++NTSTATUS xsdk_gpu_pool(uint32_t size_bytes)
++{
++	const uint32_t pages = (size_bytes + PAGE_BYTES - 1) / PAGE_BYTES;
++	if (pool_base || !pages || pages > POOL_PAGES_MAX)
++		return STATUS_INVALID_PARAMETER;
++	uint8_t *const memory = MmAllocatePhysicalMemoryEx(
++		0, pages * PAGE_BYTES, PAGE_READWRITE | PAGE_WRITECOMBINE | MEM_LARGE_PAGES, 0, UINT32_MAX, PAGE_BYTES);
++	if (!memory)
++		return STATUS_NO_MEMORY;
++	pool_free[0] = (PoolRange){ 0, pages };
++	pool_free_count = 1;
++	pool_pages = pages;
++	pool_base = memory;
++	return STATUS_SUCCESS;
++}
++
++void xsdk_gpu_pool_stats(XsdkGpuPoolStats *stats)
++{
++	pool_enter();
++	uint32_t largest = 0;
++	for (uint32_t i = 0; i < pool_free_count; i++)
++		if (pool_free[i].pages > largest)
++			largest = pool_free[i].pages;
++	*stats = (XsdkGpuPoolStats){ .bytes = pool_pages * PAGE_BYTES,
++		.used = pool_used * PAGE_BYTES,
++		.peak = pool_peak * PAGE_BYTES,
++		.largest_free = largest * PAGE_BYTES,
++		.misses = pool_misses,
++		.out_bytes = pool_out_pages * PAGE_BYTES,
++		.out_peak = pool_out_peak * PAGE_BYTES };
++	pool_leave();
++}
++
++// Best fit: the smallest free range that holds it, so that the large ranges stay whole for large allocations.
++static volatile uint32_t *pool_take(uint32_t pages)
++{
++	if (!pool_base)
++		return NULL;
++	pool_enter();
++	uint32_t best = POOL_RANGES;
++	for (uint32_t i = 0; i < pool_free_count; i++)
++		if (pool_free[i].pages >= pages && (best == POOL_RANGES || pool_free[i].pages < pool_free[best].pages))
++			best = i;
++	volatile uint32_t *memory = NULL;
++	if (best != POOL_RANGES) {
++		const uint32_t at = pool_free[best].at;
++		pool_free[best].at += pages;
++		pool_free[best].pages -= pages;
++		if (!pool_free[best].pages) {
++			memmove(&pool_free[best], &pool_free[best + 1], (pool_free_count - best - 1) * sizeof pool_free[0]);
++			pool_free_count--;
++		}
++		pool_taken[at] = (uint16_t)pages;
++		pool_used += pages;
++		if (pool_used > pool_peak)
++			pool_peak = pool_used;
++		memory = (volatile uint32_t *)(pool_base + (size_t)at * PAGE_BYTES);
++	}
++	pool_leave();
++	return memory;
++}
++
++// False when the memory isn't the pool's.
++static bool pool_give(volatile uint32_t *memory)
++{
++	const uintptr_t offset = (uintptr_t)memory - (uintptr_t)pool_base;
++	if (!pool_base || (uintptr_t)memory < (uintptr_t)pool_base || offset >= (uintptr_t)pool_pages * PAGE_BYTES)
++		return false;
++	const uint32_t at = (uint32_t)(offset / PAGE_BYTES);
++	pool_enter();
++	const uint32_t pages = pool_taken[at];
++	if (pages) {
++		pool_taken[at] = 0;
++		pool_used -= pages;
++		uint32_t i = 0;   // the first free range above it
++		while (i < pool_free_count && pool_free[i].at < at)
++			i++;
++		const bool joins_below = i > 0 && pool_free[i - 1].at + pool_free[i - 1].pages == at;
++		const bool joins_above = i < pool_free_count && at + pages == pool_free[i].at;
++		if (joins_below && joins_above) {
++			pool_free[i - 1].pages += pages + pool_free[i].pages;
++			memmove(&pool_free[i], &pool_free[i + 1], (pool_free_count - i - 1) * sizeof pool_free[0]);
++			pool_free_count--;
++		} else if (joins_below) {
++			pool_free[i - 1].pages += pages;
++		} else if (joins_above) {
++			pool_free[i].at = at;
++			pool_free[i].pages += pages;
++		} else if (pool_free_count < POOL_RANGES) {
++			memmove(&pool_free[i + 1], &pool_free[i], (pool_free_count - i) * sizeof pool_free[0]);
++			pool_free[i] = (PoolRange){ at, pages };
++			pool_free_count++;
++		}   // else more pieces than the list holds: this one stays out of use
++	}
++	pool_leave();
++	return true;
++}
++
+ static volatile uint32_t *allocate(uint32_t size_bytes, uint32_t protect)
+ {
+-	const uint32_t rounded = (size_bytes + PAGE_BYTES - 1) & ~(PAGE_BYTES - 1);
++	const uint32_t rounded = size_bytes ? (size_bytes + PAGE_BYTES - 1) & ~(PAGE_BYTES - 1) : PAGE_BYTES;
++	if (protect == PAGE_WRITECOMBINE) {
++		volatile uint32_t *const pooled = pool_take(rounded / PAGE_BYTES);
++		if (pooled)
++			return pooled;
++	}
+ 	volatile uint32_t *const memory =
+ 		MmAllocatePhysicalMemoryEx(0, rounded, PAGE_READWRITE | protect | MEM_LARGE_PAGES, 0, UINT32_MAX, PAGE_BYTES);
+ 	if (!memory)
+ 		xsdk_log_write("gpu: MmAllocatePhysicalMemoryEx(%u bytes) failed", (unsigned)rounded);
++	else if (protect == PAGE_WRITECOMBINE && pool_base) {
++		pool_enter();
++		pool_misses++;
++		if (pool_out_count < POOL_RANGES) {   // else not counted
++			pool_out[pool_out_count++] = (PoolRange){ (uint32_t)(uintptr_t)memory, rounded / PAGE_BYTES };
++			pool_out_pages += rounded / PAGE_BYTES;
++			if (pool_out_pages > pool_out_peak)
++				pool_out_peak = pool_out_pages;
++		}
++		pool_leave();
++	}
+ 	return memory;
+ }
+ 
+@@ -340,8 +483,19 @@ volatile uint32_t *xsdk_gpu_alloc(uint32_t size_bytes)
+ 
+ void xsdk_gpu_free(volatile uint32_t *memory)
+ {
+-	if (memory)
+-		MmFreePhysicalMemory(0, (void *)memory);
++	if (!memory || pool_give(memory))
++		return;
++	if (pool_base) {
++		pool_enter();
++		for (uint32_t i = 0; i < pool_out_count; i++)
++			if (pool_out[i].at == (uint32_t)(uintptr_t)memory) {
++				pool_out_pages -= pool_out[i].pages;
++				pool_out[i] = pool_out[--pool_out_count];
++				break;
++			}
++		pool_leave();
++	}
++	MmFreePhysicalMemory(0, (void *)memory);
+ }
+ 
+ uint32_t xsdk_gpu_address(volatile const uint32_t *memory)

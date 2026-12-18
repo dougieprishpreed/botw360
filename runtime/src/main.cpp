@@ -87,6 +87,7 @@ int botw360_main(int argc, char** argv) {
     sigaction(SIGILL, &sa, nullptr);
 #endif
     plat::install_fault_handler();
+    plat::gpu_reserve();
     packfs::init(g_game_root);
     region::init(g_game_root, "");
     mem::init();

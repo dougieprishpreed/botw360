@@ -199,6 +199,11 @@ overlay arena and under 1 MB of runtime area, nothing in MEM1 or the foreground 
 the game's own constant (448 MB at 0xA0000000): the console's 0xA0000000 belongs to the kernel, so the recompiler reads
 those two constants from the runtime (`codegen.py IMM_PATCH`, `imm.cpp`), and layout B puts the arena right after MEM2.
 
+The loader reads the RPX one section at a time (`loader.cpp load_main`): the header, the section table, then each
+section it places, the symbols and the relocations of data. Reading the whole file and unpacking every section first
+took about 75 MB of C heap at the console's start, and the heap kept it. The relocations of code sections are skipped:
+the recompiled code holds those addresses already.
+
 ## Game data packs (`tools/convert360/datapack.py`, `runtime/src/coreinit/packfs.cpp`)
 
 The game's `content/` and the DLC's `aoc/` hold about 53,000 files. Loose on a FAT32 USB drive they took hours to
@@ -290,6 +295,33 @@ Vertex buffers are read by the GPU in place where the format allows; the rest ar
 upload ring. xsdk patch 0011 and vulkan4xenon patch 0002 add the 2_10_10_10 formats (the game's packed normals),
 which were 97% of the conversions; on the route's gameplay frame 3,756 attributes are read straight and 76 converted
 (8-bit and 8_8 formats, unswapped 32-bit floats, and draws whose indices are too far apart for one vertex range).
+
+### GPU memory
+
+Every xsdk GPU allocation is physically contiguous memory from the kernel (`MmAllocatePhysicalMemoryEx`, 64 KB pages,
+write-combined): the per-frame upload rings, the swapchain, xsdk's command stream, vulkan4xenon's tile space and index
+copies, and every image. Late in boot the pager hands the free memory to the game and keeps 64 MB free, in
+pieces, so a large allocation then could fail (the fifth candidate: its two 24 MB rings took the reserve, and the
+swapchain's 3.6 MB failed).
+
+- xsdk patch 0012 adds a GPU pool: `xsdk_gpu_pool` takes one large-page allocation, and write-combined allocations
+  come from it first (best fit, freed ranges merged), from the kernel only when it can't hold them (counted as
+  misses). The runtime takes 96 MB at start, before the loader and the pager (`plat::gpu_reserve`,
+  `BOTW360_GPU_POOL_MB`, 0 for none).
+- The console's upload rings are 8 MB a frame (`BOTW360_RING_MB`); a texture larger than what is left of the ring
+  sends the frame's commands so far and starts the ring again.
+- Images are kept to a budget (`textures.cpp images_trim`): the pool less 40 MB on the console (the rings, swapchain,
+  stream, tile space and index copies are about 31 MB), none on the test host; `BOTW360_IMAGE_MB` sets it. Past it the
+  images unused longest go, down to 7/8 of it: textures not used by the frame in flight first, then surfaces unused
+  for 60 frames, with their views and framebuffers. Without the budget the images reached 115 MB at the title and
+  194 MB in the shrine (Xenia, route of run 36). Textures unused for 600 frames and surfaces unused for 1800 go
+  anyway. A texture the device has no memory for is drawn with a stand-in that frame and tried again the next.
+- If the renderer can't start (no device, no swapchain), it gives back everything it made (`vk_abandon`), so the
+  status screen can take the GPU back.
+
+The `[beat]` lines give the pool's use and the GPU memory from the kernel past it now (`GPU pool U of P MB (+M MB past
+it)`), the status screen's first line the same as `gpu U/P MB +M`, and the `[render] textures` lines what the budget
+let go.
 
 
 ### The draw census (`runtime/src/latte/render/census.cpp`)

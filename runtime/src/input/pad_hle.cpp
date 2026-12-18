@@ -154,7 +154,7 @@ void start_sampling_thread() {
         pthread_t th;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
-        pthread_attr_setstacksize(&attr, 8u << 20);
+        pthread_attr_setstacksize(&attr, threads::host_stack_bytes());
         int r = pthread_create(
             &th, &attr, [](void*) -> void* {
                 sampling_main();

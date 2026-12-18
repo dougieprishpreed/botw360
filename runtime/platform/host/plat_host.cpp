@@ -247,4 +247,6 @@ bool pad_read(uint32_t*, float*, float*, float*, float*) { return false; }
 void pad_rumble(bool) {}
 void display_release() {}
 void display_reclaim() {}
+void gpu_reserve() {}
+bool gpu_memory(uint32_t*, uint32_t*, uint32_t*) { return false; }
 }  // namespace plat

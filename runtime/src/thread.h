@@ -86,6 +86,9 @@ const char* current_name();
 GuestThread* get(uint32_t os);
 // Wraps a host thread that is not a guest thread (alarm/audio/GPU callbacks) so it can run guest code.
 GuestThread* adopt_host_thread(const char* name, uint32_t stack_size, int core);
+// The host stack of a thread that runs guest code: 256 KB on the console (it commits a stack whole), 64 MB elsewhere.
+// Every host thread that calls into guest code takes this size.
+size_t host_stack_bytes();
 void init_context(PPCContext* c, uint32_t stack_top, int core);
 // Run the RPX entry on a new host thread as the default thread of core 1.
 void start_main(uint32_t entry, uint32_t argc, uint32_t argv, uint32_t stack_size);

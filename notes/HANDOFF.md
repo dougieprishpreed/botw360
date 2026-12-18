@@ -2,7 +2,7 @@
 
 Read this first. docs/ARCHITECTURE.md explains the design; docs/BUILDING.md has the build steps.
 
-## Where it stands (2026-12-17, night)
+## Where it stands (2026-12-18)
 
 - The recompiler covers all of v208's U-King.rpx: 201,784 functions, 9,346,146 instructions, 1,125 units.
 - The test host (Linux, WSL distro CTR360-XSDK) runs the scripted route into the open world: title, new game, the
@@ -24,8 +24,62 @@ Read this first. docs/ARCHITECTURE.md explains the design; docs/BUILDING.md has 
   - The pager keeps a budget of guest memory resident (docs/ARCHITECTURE.md, "Memory paging"). The host route with
     `BOTW360_PAGER_MB=280` reaches the save with about 600 MB in the swap file (runP9).
 - Console: the runtime builds for xSDK. The pager is on by default and keeps 64 MB of the console's memory free.
-- Not seen on hardware yet: the code cache (`code.pak`), the pager and its swap file, the audio thread and the FATX
-  name mapping.
+- Seen on hardware (fifth candidate, 95 s): the pager, its ring and its swap file. Not seen yet: module loads from
+  `code.pak`, the audio thread (it failed to start there: fixed in the sixth) and the FATX name mapping.
+
+## The sixth candidate (2026-12-18, evening)
+
+Copied to the user's `E:\Apps\botw360` by `tools/xsdk/stage.py`. default.xex (image 0x82000000-0x8B940000, MD5
+B892AD882CAA3D4750AE5B9A51A14E20) and code.pak (`data\code.pak`, MD5 A3362FC360ADEFFF76214B0DBD57D455) come from
+the same build. The packs and the shader cache are unchanged.
+
+- The fifth candidate crashed to the dashboard after the boot screen. Its log (copy:
+  `work/console-logs/candidate5.default.log`) shows paging working on hardware for 95 s: evictions, the ring, the swap
+  file, no stuck stop. Then the renderer started:
+  - its two 24 MB upload rings took the free memory the pager keeps, so the swapchain's 3.6 MB
+    (`MmAllocatePhysicalMemoryEx(3801088 bytes) failed`) had none: `vkCreateSwapchainKHR returned -3`, `no renderer`;
+  - the failed start left xsdk's GPU open, and the status screen's own `xsdk_gpu_open` asserted `!ring` (gpu.c:354):
+    abort, exit status 134, dashboard.
+  - Also in it: the AX thread failed (`ExCreateThread failed: 0xC000009A`: it asked for a 64 MB stack), and six
+    `malloc` fallbacks at start (the loader's whole-file read and unpacked sections, about 75 MB kept by the C heap).
+- What changed (docs/ARCHITECTURE.md, "GPU memory"):
+  - xsdk patch 0012: a GPU pool. 96 MB taken at start, before the loader and the pager (`BOTW360_GPU_POOL_MB`).
+  - Upload rings 8 MB a frame on the console (`BOTW360_RING_MB`); a large texture sends the frame so far and goes on.
+  - An image budget: the pool less 40 MB (`BOTW360_IMAGE_MB`). Past it the images unused longest go.
+  - A renderer that can't start gives everything back (`vk_abandon`), so the status screen takes the GPU back.
+  - The loader reads the RPX one section at a time.
+  - The AX and pad threads take the console's 256 KB host stack.
+- Checked:
+  - Test host, budget 48 MB, every frame drawn, 180 s into the new game: 859 textures and 272 surfaces let go, no
+    fault, no image without memory. The images that scene uses every frame come to about 96 MB, so it stays over
+    a 48 MB budget: the rest comes from outside the pool.
+  - Xenia (`BOTW360_PAGER_NOSTOP=1`): the pool is taken (`[gpu] pool of 96 MB: taken`), the swapchain opens, and the
+    boot screen uses 37 MB of the pool (rings, swapchain, command stream, tile space, 9 MB of images). The new-game
+    route with every 10th frame drawn (run45) ran 373 s without a fault: images held near 96 MB, 847 textures and
+    303 surfaces let go, no image without memory.
+  - Tooling: `xenia_run.ps1` exits 255 at the end because `route_progress.py` looks for the host route log at
+    `work/runs/run14-full/runtime.log`, which is gone; the run itself is fine. Don't pipe the script into
+    `Select-Object -First`: that stops it before it ends Xenia (run45 was stopped by its id).
+- Not checked: the console's free memory with the pool taken. The pager now has about 20 MB less to work with than
+  in the fifth candidate (96 MB pool, about 75 MB back from the loader).
+
+What to read in default.log:
+
+- `[gpu] pool of 96 MB: taken`, and the free memory after it. `NOT TAKEN` means no contiguous 96 MB at start: try
+  `BOTW360_GPU_POOL_MB=64` in botw360.ini.
+- `memory: N MB free after the loader`: about 75 MB more than the fifth candidate's 165, less the pool.
+- `[render] images kept to 56 MB`, then `[render] presenting to 2 swapchain images`.
+- `[beat]` lines end `GPU pool U of P MB (+M MB past it)`: M is GPU memory from the kernel's free memory now, past the
+  pool (the pager makes room again). `[render] no memory for a WxH image` means the kernel had none either: that texture
+  is drawn with a stand-in that frame.
+- `[render] textures` lines end with what the budget let go.
+- The pool can sit part empty while earlier overflow stays past it: an image stays where it was made until the budget
+  lets it go (Xenia run46 at 90 s: 43 of 96 MB used, +89 MB past it, images 110 MB). If the console shows the same
+  with free memory short, the budget's 60-frame grace for surfaces or the pool's size is the thing to change.
+- The status screen's first line ends `gpu U/P MB +M`.
+- Pager cost: the fifth candidate's swap restores took 31-36 ms each (219 in 10 s at 70 s: about 8 s of stopped
+  world). They likely wait behind the game's 4 MB reads on the same USB drive. That is the next thing to look at if it
+  reaches the title but crawls.
 
 ## The fifth candidate (2026-12-18)
 
@@ -168,8 +222,8 @@ Things to look for in default.log:
 
 ## Next
 
-1. Hardware: the user's boot test of the fourth candidate. Read default.log against the list above. Check that it
-   gets past 11 s, then the `malloc ... failed` lines, then `[render] frame N drawn` and whether the TV shows the game.
+1. Hardware: the user's boot test of the sixth candidate. Read default.log against "What to read" in its section:
+   the pool, the swapchain, `[render] frame N drawn`, and whether the TV shows the game.
 2. The renderer's blurred title scene: why the classification pass (draw before the class passes, ps 37906000,
    `p_8164048942c0707e`) writes 4/255 for every pixel. It reads the 8_8 G-buffer target 0BCCF000 with channel
    selects (R, R, R, 1); look at what the G-buffer draws write into it and at the class shader's inputs.

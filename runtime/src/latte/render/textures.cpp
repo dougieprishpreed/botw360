@@ -7,6 +7,7 @@
 #include "textures.h"
 
 #include <algorithm>
+#include <stdlib.h>
 #include <string.h>
 
 #include <map>
@@ -15,11 +16,14 @@
 
 #include "../../log.h"
 #include "../../mem.h"
+#include "../../platform.h"
+#include "../../switches.h"
 #include "../addrlib/LatteAddrLib.h"
 
 namespace latte::render {
 TexStats g_tex_stats;
 void (*g_before_transfer)(VkDeviceSize ring_bytes) = nullptr;
+void (*g_on_view_gone)(VkImageView view) = nullptr;
 
 namespace {
 using Latte::E_GX2SURFFMT;
@@ -221,9 +225,12 @@ struct Texture {
     Image img;
     TexFormat tf;
     uint64_t hash = 0, checked_frame = 0, last_used = 0;
+    uint64_t starved_frame = ~0ull;  // the frame the device last had no memory for its image: no retry until the next
     std::map<uint64_t, VkImageView> views;
     bool refused = false;  // the device can't make its image (vulkan4xenon: 2D arrays): a stand-in, not a retry a frame
+    const Surface* surface = nullptr;  // a holder of views of this surface (texture_view), with no image of its own
 };
+uint64_t g_frame = 0;  // the frame being recorded (images_trim)
 std::unordered_map<uint64_t, Texture> g_textures;
 std::unordered_map<uint64_t, Surface> g_surfaces;
 // address -> keys of the surfaces there: one a format and size, as games reuse memory for other formats (BotW tone
@@ -294,6 +301,11 @@ bool upload(Texture& tx, const TexDesc& t) {
     for (const Part& p : parts) {
         VkDeviceSize off;
         uint8_t* dst = ring.alloc(p.lv.data.size(), 16, off);
+        if (!dst && g_before_transfer) {
+            // a texture larger than what is left of the ring goes in parts: what is recorded so far runs first
+            g_before_transfer(p.lv.data.size());
+            dst = ring.alloc(p.lv.data.size(), 16, off);
+        }
         if (!dst) {
             LOG("[render] upload ring full: texture %08x left partly loaded", t.addr);
             break;
@@ -452,6 +464,7 @@ Surface* surface_get(uint32_t addr, uint32_t format, uint32_t pitch, uint32_t he
         barrier_all(g_vk.cb());
         it = g_surfaces.emplace(key, std::move(s)).first;
     }
+    it->second.last_used = g_frame;
     std::vector<uint64_t>& at = g_surface_at[addr];
     if (std::find(at.begin(), at.end(), key) == at.end()) at.push_back(key);
     return &it->second;
@@ -560,6 +573,8 @@ VkImageView texture_view(const TexDesc& t, bool shadow, uint64_t frame, uint64_t
             key = fnv((const uint8_t*)t.dst_sel, 4, key);
             key = fnv((const uint8_t*)&t.dim, 4, key);
             Texture& holder = g_textures[key ^ 0x5355524641434521ull];
+            holder.surface = s;
+            s->last_used = frame;
             auto v = holder.views.find(0);
             if (v == holder.views.end()) {
                 const VkImageViewType vt = view_type(t) == VK_IMAGE_VIEW_TYPE_2D_ARRAY ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
@@ -584,14 +599,21 @@ VkImageView texture_view(const TexDesc& t, bool shadow, uint64_t frame, uint64_t
     tx.last_used = frame;
     const bool cube = t.dim == Latte::E_DIM::DIM_CUBEMAP, is3d = t.dim == Latte::E_DIM::DIM_3D,
                array = view_type(t) == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-    if (tx.refused) return dummy_view(cube, is3d, array);
+    if (tx.refused || tx.starved_frame == frame) return dummy_view(cube, is3d, array);
     if (!tx.img.image || tx.checked_frame != frame) {
         const uint64_t h = fingerprint(t);
         if (!tx.img.image || h != tx.hash) {
             if (tx.img.image) g_tex_stats.reloads++;
             tx.tf = tf;
             tx.hash = h;
+            const uint32_t failures = g_vk.memory_failures;
             if (!upload(tx, t)) {
+                // no memory for it now: a stand-in this time, and another try at its next use
+                if (g_vk.memory_failures != failures) {
+                    tx.hash = 0;
+                    tx.starved_frame = frame;
+                    return dummy_view(cube, is3d, array);
+                }
                 if (!tx.img.image) {
                     tx.refused = true;
                     g_tex_stats.unsupported++;
@@ -631,25 +653,121 @@ VkImageView texture_view(const TexDesc& t, bool shadow, uint64_t frame, uint64_t
     return v->second;
 }
 
-void textures_trim(uint64_t frame) {
-    for (auto it = g_textures.begin(); it != g_textures.end();) {
-        if (frame - it->second.last_used > 600 && it->second.img.image) {
-            Image img = it->second.img;
-            for (auto& v : it->second.views) vkDestroyImageView(g_vk.dev, v.second, nullptr);
-            image_free_later(img);
-            it = g_textures.erase(it);
-        } else {
-            ++it;
+namespace {
+// what is let go is freed once the frame's commands have run, and only what the frame in flight doesn't use goes:
+// last_used + 2 <= frame (vk_ctx: the dead lists of the slot about to be recorded wait for that slot's last frame)
+void texture_drop(std::unordered_map<uint64_t, Texture>::iterator it) {
+    for (auto& v : it->second.views) {
+        if (g_on_view_gone) g_on_view_gone(v.second);
+        view_free_later(v.second);
+    }
+    image_free_later(it->second.img);
+    g_textures.erase(it);
+}
+
+// with the views made to sample it and the framebuffers drawn into it
+void surface_drop(std::unordered_map<uint64_t, Surface>::iterator it) {
+    const Surface* s = &it->second;
+    for (auto t = g_textures.begin(); t != g_textures.end();) {
+        auto next = std::next(t);
+        if (t->second.surface == s) texture_drop(t);
+        t = next;
+    }
+    if (g_on_view_gone) g_on_view_gone(it->second.img.view);
+    auto at = g_surface_at.find(s->addr);
+    if (at != g_surface_at.end()) {
+        at->second.erase(std::remove(at->second.begin(), at->second.end(), it->first), at->second.end());
+        if (at->second.empty()) g_surface_at.erase(at);
+    }
+    image_free_later(it->second.img);
+    g_surfaces.erase(it);
+}
+
+uint64_t image_budget() {
+    static int64_t budget = -1;
+    if (budget < 0) {
+        budget = 0;
+        uint32_t used = 0, pool = 0, out = 0;
+        if (const char* v = switches::get("BOTW360_IMAGE_MB"))
+            budget = (int64_t)atoi(v) << 20;
+        else if (plat::gpu_memory(&used, &pool, &out) && pool > 64)
+            // the pool less the renderer's own buffers: the upload rings, the swapchain, xsdk's command stream,
+            // vulkan4xenon's tile space and index copies (about 32 MB at 8 MB rings), and a margin
+            budget = (int64_t)(pool - 40) << 20;
+        if (budget) LOG("[render] images kept to %lld MB", (long long)(budget >> 20));
+    }
+    return (uint64_t)budget;
+}
+
+struct TrimStats {
+    uint64_t textures = 0, surfaces = 0, bytes = 0, logged = 0;
+} g_trim;
+}  // namespace
+
+void images_trim(uint64_t frame) {
+    g_frame = frame;
+    if (frame % 64 == 0) {
+        for (auto it = g_textures.begin(); it != g_textures.end();) {
+            auto next = std::next(it);
+            if (frame - it->second.last_used > 600 && !it->second.refused) texture_drop(it);
+            it = next;
         }
+    }
+    if (frame % 64 == 32) {
+        for (auto it = g_surfaces.begin(); it != g_surfaces.end();) {
+            auto next = std::next(it);
+            if (frame - it->second.last_used > 1800) surface_drop(it);
+            it = next;
+        }
+    }
+    const uint64_t budget = image_budget();
+    const uint64_t live = g_vk.image_bytes - g_vk.image_bytes_dying;
+    if (!budget || live <= budget) return;
+    // down to 7/8 of the budget, the longest unused first: textures, then surfaces
+    struct Cand {
+        uint64_t order, key;
+        bool surface;
+    };
+    std::vector<Cand> c;
+    for (auto& t : g_textures)
+        if (t.second.img.image && t.second.last_used + 2 <= frame) c.push_back({t.second.last_used, t.first, false});
+    for (auto& s : g_surfaces)
+        if (s.second.img.image && s.second.last_used + 60 <= frame)
+            c.push_back({(1ull << 62) + s.second.last_used, s.first, true});
+    std::sort(c.begin(), c.end(), [](const Cand& a, const Cand& b) { return a.order < b.order; });
+    const uint64_t target = budget - budget / 8;
+    for (const Cand& k : c) {
+        if (g_vk.image_bytes - g_vk.image_bytes_dying <= target) break;
+        const uint64_t before = g_vk.image_bytes_dying;
+        if (k.surface) {
+            auto it = g_surfaces.find(k.key);
+            if (it == g_surfaces.end()) continue;
+            surface_drop(it);
+            g_trim.surfaces++;
+        } else {
+            auto it = g_textures.find(k.key);
+            if (it == g_textures.end()) continue;
+            texture_drop(it);
+            g_trim.textures++;
+        }
+        g_trim.bytes += g_vk.image_bytes_dying - before;
+    }
+    if (frame - g_trim.logged >= 600 || !g_trim.logged) {
+        g_trim.logged = frame;
+        LOG("[render] over the image budget (%llu MB of %llu): %llu textures and %llu surfaces let go so far (%llu MB)",
+            (unsigned long long)(live >> 20), (unsigned long long)(budget >> 20), (unsigned long long)g_trim.textures,
+            (unsigned long long)g_trim.surfaces, (unsigned long long)(g_trim.bytes >> 20));
     }
 }
 
 void textures_report() {
     LOG("[render] textures: %zu cached, %llu uploads (%llu MB), %llu reloads, %llu reads of surfaces, %llu unsupported; "
-        "surfaces %zu; images %u (%llu MB)",
+        "surfaces %zu; images %u (%llu MB); over budget: %llu textures and %llu surfaces let go (%llu MB), "
+        "%u images without memory",
         g_textures.size(), (unsigned long long)g_tex_stats.uploads,
         (unsigned long long)(g_tex_stats.upload_bytes >> 20), (unsigned long long)g_tex_stats.reloads,
         (unsigned long long)g_tex_stats.from_surfaces, (unsigned long long)g_tex_stats.unsupported, g_surfaces.size(),
-        g_vk.image_count, (unsigned long long)(g_vk.image_bytes >> 20));
+        g_vk.image_count, (unsigned long long)(g_vk.image_bytes >> 20), (unsigned long long)g_trim.textures,
+        (unsigned long long)g_trim.surfaces, (unsigned long long)(g_trim.bytes >> 20), g_vk.memory_failures);
 }
 }  // namespace latte::render

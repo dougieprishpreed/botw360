@@ -57,5 +57,10 @@ struct TexStats {
 };
 extern TexStats g_tex_stats;
 void textures_report();
-void textures_trim(uint64_t frame);  // frees textures not used for a while
+// At each frame's end (frame: the one about to be recorded). Textures unused for 10 s go, and surfaces unused for 30 s.
+// Past the image budget, the images unused longest go as well: textures first, then surfaces unused for a second.
+// BOTW360_IMAGE_MB sets the budget; the console's default leaves room in its GPU pool for the renderer's own buffers.
+void images_trim(uint64_t frame);
+// Set by the renderer: a view that is going away, so that what was made with it (framebuffers) goes too.
+extern void (*g_on_view_gone)(VkImageView view);
 }  // namespace latte::render

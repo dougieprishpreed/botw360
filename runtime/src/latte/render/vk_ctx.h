@@ -44,6 +44,7 @@ struct Frame {
     bool recording = false, submitted = false;
     std::vector<Image> dead_images;  // freed once this frame's commands have run
     std::vector<VkFramebuffer> dead_framebuffers;
+    std::vector<VkImageView> dead_views;
 };
 
 struct Ctx {
@@ -62,7 +63,9 @@ struct Ctx {
     std::vector<VkImage> sc_images;
     uint32_t sc_width = 0, sc_height = 0;
     VkDeviceSize image_bytes = 0;  // live images' memory
+    VkDeviceSize image_bytes_dying = 0;  // of those, the ones let go and freed when their frame's commands have run
     uint32_t image_count = 0;
+    uint32_t memory_failures = 0;  // images whose memory the device didn't have
 
     Frame& frame() { return frames[cur]; }
     VkCommandBuffer cb() { return frames[cur].cb; }
@@ -84,6 +87,7 @@ void vk_wait_idle();
 bool image_create(Image& img, VkFormat format, uint32_t w, uint32_t h, uint32_t levels, uint32_t layers,
                   VkImageUsageFlags usage, bool cube = false, bool is_3d = false, uint32_t depth = 1);
 void image_free_later(Image& img);  // after the current frame's commands
+void view_free_later(VkImageView view);
 VkImageView view_create(const Image& img, VkImageViewType type, VkFormat format, VkComponentMapping swz,
                         uint32_t base_level, uint32_t levels, uint32_t base_layer, uint32_t layers,
                         VkImageAspectFlags aspect);

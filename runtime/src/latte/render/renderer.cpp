@@ -13,6 +13,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -621,6 +622,18 @@ VkFramebuffer framebuffer(const FbKey& k) {
     vk_ok("vkCreateFramebuffer", vkCreateFramebuffer(g_vk.dev, &ci, nullptr, &fb));
     g_fbs[k] = fb;
     return fb;
+}
+
+// an image view going away (textures.cpp images_trim): the framebuffers made with it go after the frame's commands
+void forget_view(VkImageView v) {
+    for (auto it = g_fbs.begin(); it != g_fbs.end();) {
+        if (std::find(it->first.views, it->first.views + it->first.n, v) != it->first.views + it->first.n) {
+            g_vk.frame().dead_framebuffers.push_back(it->second);
+            it = g_fbs.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 // the open pass
@@ -2320,7 +2333,12 @@ bool init() {
     v4x_set_shader_cache((g_user_root + "/shaders").c_str());
     load_known_refused(g_user_root + "/shaders/xsc-" + xsdk_xsc_version());
 #endif
-    if (!vk_open(g_cfg.console, (VkDeviceSize)(g_cfg.console ? 24 : 192) << 20)) {
+    // the per-frame upload ring, one for each frame in flight: GPU memory on the console, where 24 MB each was half the
+    // memory left when the fifth candidate's renderer started. A texture larger than what is left goes in parts
+    // (textures.cpp); BOTW360_RING_MB sets it.
+    const char* ring_mb = switches::get("BOTW360_RING_MB");
+    const VkDeviceSize ring_bytes = (VkDeviceSize)(ring_mb ? std::max(2, atoi(ring_mb)) : g_cfg.console ? 8 : 192) << 20;
+    if (!vk_open(g_cfg.console, ring_bytes)) {
         g_failed = true;
         LOG("[render] no renderer: Vulkan did not start");
         plat::display_reclaim();
@@ -2328,6 +2346,7 @@ bool init() {
     }
     g_ubo_align = std::max<VkDeviceSize>(16, g_vk.props.limits.minUniformBufferOffsetAlignment);
     g_before_transfer = before_transfer;
+    g_on_view_gone = forget_view;
     if (g_spirv_dump) {  // the console's present pass, which the test host doesn't draw
         dump_spirv(kPresent_vert, sizeof kPresent_vert, false);
         dump_spirv(kPresent_frag, sizeof kPresent_frag, false);
@@ -2642,7 +2661,7 @@ void on_swap() {
         if (tp) frame_times_log(present_us, frame_time_now_us() - ts, st.draws, st.waiting);
         if (dumped) vk_wait_idle();  // the test host: written now, not when this frame's slot comes round again
         g_frame_id++;
-        if (g_frame_id % 64 == 0) textures_trim(g_frame_id);
+        images_trim(g_frame_id);
         // the console logs one frame in 600 (log writes share the USB with the game's reads)
         if (!g_cfg.console || g_drawn_frames % 600 == 1) {
         LOG("[render] frame %llu drawn: %llu of %llu draws, %llu passes, %llu pipelines, %llu clears, %llu copies, "

@@ -138,6 +138,9 @@ constexpr size_t kHostStack = 256u << 10;
 #else
 constexpr size_t kHostStack = 64u << 20;  // guest recursion maps onto the host stack
 #endif
+}  // namespace
+size_t host_stack_bytes() { return kHostStack; }
+namespace {
 
 int core_index(int core) { return core >= 0 && core <= 2 ? core : 1; }
 

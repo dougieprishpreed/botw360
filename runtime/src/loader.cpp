@@ -54,43 +54,62 @@ bool load_main(const std::string& path) {
     // unbuffered: newlib's fread then reads straight into raw in one call; buffered, it refilled 1 KB a request
     // (xsdk-stdio-and-edram-traps): 23 MB in ~6.5 s on the console's USB drive, 25,855 reads in Xenia
     setvbuf(f, nullptr, _IONBF, 0);
-    std::vector<uint8_t> raw;
-    fseek(f, 0, SEEK_END);
-    raw.resize(ftell(f));
-    fseek(f, 0, SEEK_SET);
-    fread(raw.data(), 1, raw.size(), f);
-    fclose(f);
-    const uint8_t* h = raw.data();
-    if (be32(h) != 0x7F454C46) return false;
+    struct Closer {
+        FILE* f;
+        ~Closer() { fclose(f); }
+    } closer{f};
+    // One section at a time, and only those placed or read here: not the code (35 MB unpacked) or its relocations.
+    // Reading the whole file and unpacking every section took about 75 MB at the console's boot; freed, it stayed in
+    // the C heap rather than going back to the system, and the renderer found no memory when it started.
+    auto read_at = [f](uint32_t off, void* to, size_t n) {
+        return fseek(f, (long)off, SEEK_SET) == 0 && fread(to, 1, n, f) == n;
+    };
+    uint8_t eh[0x34];
+    if (!read_at(0, eh, sizeof eh) || be32(eh) != 0x7F454C46) return false;
     g_main.path = path;
-    g_main.entry = be32(h + 0x18);
-    uint32_t shoff = be32(h + 0x20);
-    uint16_t shentsize = be16(h + 0x2E), shnum = be16(h + 0x30);
+    g_main.entry = be32(eh + 0x18);
+    const uint32_t shoff = be32(eh + 0x20);
+    const uint16_t shentsize = be16(eh + 0x2E), shnum = be16(eh + 0x30);
     std::vector<Shdr> sh(shnum);
-    std::vector<std::vector<uint8_t>> data(shnum);
-    for (int i = 0; i < shnum; i++) {
-        const uint8_t* p = h + shoff + i * shentsize;
-        Shdr& s = sh[i];
-        uint32_t* fld = &s.name;
-        for (int k = 0; k < 10; k++) fld[k] = be32(p + 4 * k);
-        if (s.type == SHT_NOBITS || !s.size) continue;
-        const uint8_t* src = h + s.offset;
-        if (s.flags & SHF_RPL_ZLIB) {
-            uLongf usize = be32(src);
-            data[i].resize(usize);
-            if (uncompress(data[i].data(), &usize, src + 4, s.size - 4) != Z_OK) {
-                LOG("loader: zlib error in section %d", i);
-                return false;
-            }
-            s.size = (uint32_t)usize;
-        } else {
-            data[i].assign(src, src + s.size);
+    {
+        std::vector<uint8_t> raw((size_t)shentsize * shnum);
+        if (!read_at(shoff, raw.data(), raw.size())) return false;
+        for (int i = 0; i < shnum; i++) {
+            uint32_t* fld = &sh[i].name;
+            for (int k = 0; k < 10; k++) fld[k] = be32(raw.data() + i * shentsize + 4 * k);
         }
     }
+    // a compressed section's size is its unpacked size from here on (the section's first word); packed keeps the other
+    std::vector<uint32_t> packed(shnum, 0);
+    for (int i = 0; i < shnum; i++) {
+        Shdr& s = sh[i];
+        if (s.type == SHT_NOBITS || !s.size || !(s.flags & SHF_RPL_ZLIB)) continue;
+        uint8_t w[4];
+        if (!read_at(s.offset, w, sizeof w)) return false;
+        packed[i] = s.size;
+        s.size = be32(w);
+    }
+    auto read_section = [&](int i, std::vector<uint8_t>& out) {
+        const Shdr& s = sh[i];
+        out.clear();
+        if (s.type == SHT_NOBITS || !s.size) return true;
+        out.resize(s.size);
+        if (!packed[i]) return read_at(s.offset, out.data(), s.size);
+        std::vector<uint8_t> z(packed[i]);
+        uLongf usize = s.size;
+        if (!read_at(s.offset, z.data(), z.size()) ||
+            uncompress(out.data(), &usize, z.data() + 4, packed[i] - 4) != Z_OK || usize != s.size) {
+            LOG("loader: zlib error in section %d", i);
+            return false;
+        }
+        return true;
+    };
+    std::vector<uint8_t> buf;
     // file info: SDA bases, stack size, TLS module index
     for (int i = 0; i < shnum; i++) {
         if (sh[i].type != SHT_RPL_FILEINFO) continue;
-        const uint8_t* fi = data[i].data();
+        if (!read_section(i, buf) || buf.size() < 0x5A) return false;
+        const uint8_t* fi = buf.data();
         g_main.sda_base = be32(fi + 0x24);
         g_main.sda2_base = be32(fi + 0x28);
         g_main.stack_size = be32(fi + 0x2C);
@@ -112,8 +131,12 @@ bool load_main(const std::string& path) {
             continue;
         }
         mem::commit(s.addr, s.size, true);
-        if (s.type == SHT_NOBITS) memset(mem::host(s.addr), 0, s.size);
-        else memcpy(mem::host(s.addr), data[i].data(), s.size);
+        if (s.type == SHT_NOBITS) {
+            memset(mem::host(s.addr), 0, s.size);
+        } else {
+            if (!read_section(i, buf)) return false;
+            memcpy(mem::host(s.addr), buf.data(), s.size);
+        }
         if (s.addr >= mem::kMem2 && s.addr < mem::kMem2 + mem::mem2_size()) {
             g_main.data_end = std::max(g_main.data_end, s.addr + s.size);
         }
@@ -152,11 +175,15 @@ bool load_main(const std::string& path) {
         if (it->second.init) it->second.init(e.addr);
     }
     // relocations
+    buf = std::vector<uint8_t>();  // let the largest placed section's copy go
     int symtab = -1;
     for (int i = 0; i < shnum; i++)
         if (sh[i].type == SHT_SYMTAB) symtab = i;
-    const uint8_t* syms = data[symtab].data();
-    const uint8_t* strtab = data[sh[symtab].link].data();
+    if (symtab < 0) return false;
+    std::vector<uint8_t> sym_data, str_data;
+    if (!read_section(symtab, sym_data) || !read_section((int)sh[symtab].link, str_data)) return false;
+    const uint8_t* syms = sym_data.data();
+    const uint8_t* strtab = str_data.data();
     std::vector<uint32_t> symval(sh[symtab].size / 16);
     int missing_data = 0;
     for (size_t j = 0; j < symval.size(); j++) {
@@ -179,7 +206,10 @@ bool load_main(const std::string& path) {
     uint32_t nrel = 0;
     for (int i = 0; i < shnum; i++) {
         if (sh[i].type != SHT_RELA) continue;
-        const uint8_t* rp = data[i].data();
+        // the code's own: the recompiler applied them
+        if (sh[i].info < shnum && (sh[sh[i].info].flags & SHF_EXECINSTR)) continue;
+        if (!read_section(i, buf)) return false;
+        const uint8_t* rp = buf.data();
         for (uint32_t off = 0; off + 12 <= sh[i].size; off += 12) {
             uint32_t at = be32(rp + off), info = be32(rp + off + 4);
             int32_t addend = (int32_t)be32(rp + off + 8);

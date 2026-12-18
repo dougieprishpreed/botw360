@@ -110,10 +110,14 @@ void host_main_loop() {
 #endif
         if (s % 5 == 0) {
             uint64_t f = latte::frames();
-            LOG("[beat] %ds frames %llu (+%llu) draws skipped %llu, guest touched %llu MB, host free %llu MB", s,
+            uint32_t gpu_used = 0, gpu_pool = 0, gpu_out = 0;
+            char gpu[80] = "";
+            if (plat::gpu_memory(&gpu_used, &gpu_pool, &gpu_out))
+                snprintf(gpu, sizeof gpu, ", GPU pool %u of %u MB (+%u MB past it)", gpu_used, gpu_pool, gpu_out);
+            LOG("[beat] %ds frames %llu (+%llu) draws skipped %llu, guest touched %llu MB, host free %llu MB%s", s,
                 (unsigned long long)f, (unsigned long long)(f - last_frames),
                 (unsigned long long)latte::skipped_draws(), (unsigned long long)(mem::committed_bytes() >> 20),
-                (unsigned long long)(plat::host_free_bytes() >> 20));
+                (unsigned long long)(plat::host_free_bytes() >> 20), gpu);
             last_frames = f;
         }
         if (s % 30 == 0) mem::log_regions("periodic");
