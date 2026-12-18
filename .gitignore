@@ -1,5 +1,5 @@
 # Game data, keys, dumps and anything derived from them: never committed
-game/
+/game/
 work/
 deps/
 generated/

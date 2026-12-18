@@ -20,6 +20,22 @@ default.
   console ELF.
 - Crash stacks in the log (host and guest frames) and a headless exit on a crash.
 
+## Rebuilding the fork
+
+`tools/xenia/fork` holds the fork's changes as one patch on oktanon/xenia-canary-xsdk 8855e35fc, and the two scripts
+that built it with MSVC 2022 Build Tools (no Vulkan SDK installer). Put the scripts in a folder beside the checkout
+(they look for `..\xenia-xsdk`), then:
+
+    git clone https://github.com/oktanon/xenia-canary-xsdk xenia-xsdk
+    git -C xenia-xsdk checkout -b botw360 8855e35fc
+    git -C xenia-xsdk submodule update --init --recursive
+    git -C xenia-xsdk am <botw360>\tools\xenia\fork\0001-botw360-fork.patch
+    build_tools.cmd
+    build_xenia.cmd
+
+`build_tools.cmd` builds glslang, spirv-opt and spirv-dis from the checkout's third_party sources into `sdk\bin`;
+`build_xenia.cmd` builds `xenia_canary.exe` (copy it to `work\xenia-fork`, where `xenia_run.ps1` looks for it).
+
 ## Running
 
 `tools/xenia/xenia_game.ps1 -Ini "NAME=value|..."` stages `work\xenia-game` (default.xex, code.pak, the packs, the

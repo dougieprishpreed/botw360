@@ -1,0 +1,969 @@
+From c579bf7b4c60954f8ab284a64312fa7d084d51a2 Mon Sep 17 00:00:00 2001
+From: Doug <dougieprishpreed@gmail.com>
+Date: Thu, 17 Dec 2026 22:46:14 -0500
+Subject: [PATCH] botw360 fork: function map, tail-call scan, linear block
+ merge, captures, guest profiler
+
+- --function_map / --scan_tail_call_distance: function bounds for GCC-built xSDK titles.
+- Control-flow simplification merges adjacent blocks in one pass (was quadratic).
+- --writable_code_pages, --capture_every/--capture_dir, --guest_profile, crash stacks, a 1 GB code cache.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/xenia/app/emulator_window.cc              | 305 ++++++++++++++++++
+ src/xenia/app/emulator_window.h               |   6 +
+ src/xenia/base/arena.cc                       |  17 +-
+ src/xenia/cpu/backend/code_cache_base.h       |   9 +-
+ .../control_flow_simplification_pass.cc       |  23 +-
+ src/xenia/cpu/ppc/ppc_scanner.cc              |  85 +++++
+ src/xenia/cpu/ppc/ppc_translator.cc           |   8 +
+ src/xenia/cpu/xex_module.cc                   |   8 +-
+ src/xenia/emulator.cc                         |  92 ++++++
+ src/xenia/emulator.h                          |   3 +
+ src/xenia/kernel/kernel_state.h               |  15 +
+ src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.cc     |  17 +-
+ src/xenia/ui/windowed_app_main_win.cc         |  62 ++++
+ 13 files changed, 630 insertions(+), 20 deletions(-)
+
+diff --git a/src/xenia/app/emulator_window.cc b/src/xenia/app/emulator_window.cc
+index fbd2f9864..3817a7085 100644
+--- a/src/xenia/app/emulator_window.cc
++++ b/src/xenia/app/emulator_window.cc
+@@ -9,6 +9,14 @@
+ 
+ #include "xenia/app/emulator_window.h"
+ 
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <map>
++#include <thread>
++#include <unordered_map>
++#include <vector>
++
+ #include "third_party/imgui/imgui.h"
+ #include "third_party/stb/stb_image_write.h"
+ #if defined(__clang__)
+@@ -26,12 +34,19 @@
+ #include "xenia/base/clock.h"
+ #include "xenia/base/cvar.h"
+ #include "xenia/base/debugging.h"
++#include "xenia/base/filesystem.h"
++#include "xenia/base/mutex.h"
+ #include "xenia/base/logging.h"
+ #include "xenia/base/platform.h"
+ #include "xenia/base/profiling.h"
+ #include "xenia/base/system.h"
+ #include "xenia/base/threading.h"
++#include "xenia/cpu/backend/backend.h"
++#include "xenia/cpu/backend/code_cache.h"
++#include "xenia/cpu/function.h"
+ #include "xenia/cpu/processor.h"
++#include "xenia/kernel/kernel_state.h"
++#include "xenia/kernel/xthread.h"
+ #include "xenia/emulator.h"
+ #include "xenia/gpu/command_processor.h"
+ #include "xenia/gpu/graphics_system.h"
+@@ -64,6 +79,28 @@ DECLARE_string(readback_resolve);
+ 
+ DECLARE_bool(readback_memexport);
+ 
++DEFINE_double(capture_every, 0,
++              "Test runs: seconds between automatic captures of the guest "
++              "output (0 = off). Saved as capture_<seconds>.png in "
++              "--capture_dir.",
++              "Display");
++DEFINE_path(capture_dir, "",
++            "Test runs: folder for --capture_every PNGs (default: captures "
++            "beside the executable).",
++            "Display");
++
++DEFINE_path(guest_profile, "",
++            "Test runs: sample the guest threads that use CPU time and write "
++            "the guest functions they run (self, and with the link register) "
++            "to this file every 10 s.",
++            "CPU");
++DEFINE_double(guest_profile_start, 0,
++              "Test runs: seconds after launch when --guest_profile starts "
++              "sampling.",
++              "CPU");
++DEFINE_int32(guest_profile_ms, 2,
++             "Test runs: milliseconds between --guest_profile samples.", "CPU");
++
+ DEFINE_bool(fullscreen, false, "Whether to launch the emulator in fullscreen.",
+             "Display");
+ 
+@@ -279,6 +316,19 @@ void EmulatorWindow::OnEmulatorInitialized() {
+         "controller hotkeys!!!");
+   }
+ 
++  if (cvars::capture_every > 0) {
++    auto_capture_thread_ =
++        threading::Thread::Create({}, [this] { AutoCaptureLoop(); });
++    auto_capture_thread_->set_name("Auto capture");
++  }
++#if XE_PLATFORM_WIN32
++  if (!cvars::guest_profile.empty()) {
++    guest_profile_thread_ =
++        threading::Thread::Create({}, [this] { GuestProfileLoop(); });
++    guest_profile_thread_->set_name("Guest profile");
++  }
++#endif
++
+   // Create a thread to listen for controller hotkeys.
+   if (cvars::controller_hotkeys) {
+     Gamepad_HotKeys_Listener =
+@@ -1160,6 +1210,261 @@ void EmulatorWindow::TakeScreenshot() {
+   ExportScreenshot(image);
+ }
+ 
++void EmulatorWindow::AutoCaptureLoop() {
++  std::filesystem::path dir = cvars::capture_dir;
++  if (dir.empty()) {
++    dir = xe::filesystem::GetExecutableFolder() / "captures";
++  }
++  std::filesystem::create_directories(dir);
++  const auto start = steady_clock::now();
++  for (uint64_t n = 1;; ++n) {
++    const auto due =
++        start + std::chrono::duration_cast<steady_clock::duration>(
++                    std::chrono::duration<double>(cvars::capture_every * n));
++    std::this_thread::sleep_until(due);
++    ui::Presenter* presenter = GetGraphicsSystemPresenter();
++    xe::ui::RawImage image;
++    if (!presenter || !presenter->CaptureGuestOutput(image)) {
++      XELOGI("Auto capture {}: no guest output yet", n);
++      continue;
++    }
++    const double seconds = cvars::capture_every * n;
++    SaveImage(dir / fmt::format("capture_{:06.1f}.png", seconds), image);
++    XELOGI("Auto capture at {:.1f} s: {}x{}", seconds, image.width,
++           image.height);
++  }
++}
++
++#if XE_PLATFORM_WIN32
++// --guest_profile: every --guest_profile_ms, each guest thread that used CPU
++// time in the last 100 ms is suspended just long enough to read its RIP and
++// its guest LR. The RIPs are resolved to guest functions under the global
++// critical region (the code cache's lock), with no thread suspended, and
++// nothing is allocated while one is (a suspended thread may hold the heap
++// lock). A RIP outside the code cache counts as "in Xenia", keyed by the LR.
++void EmulatorWindow::GuestProfileLoop() {
++  struct Busy {
++    kernel::object_ref<kernel::XThread> thread;
++    HANDLE handle;
++  };
++  std::unordered_map<uint32_t, uint64_t> last_cpu;
++  std::vector<Busy> busy;
++  constexpr int kDepth = 16;
++  std::vector<uint64_t> rips;
++  std::vector<uint32_t> lrs, fns, sps;
++  std::vector<uint32_t> chains;  // kDepth saved LRs a busy thread
++  std::map<std::vector<uint32_t>, uint64_t> by_chain;
++  auto* memory = emulator_->memory();
++  // a guest word, if its page is readable (no fault on a stale chain)
++  const auto read32 = [&](uint32_t a, uint32_t* v) {
++    if (a < 0x10000 || (a & 3)) return false;
++    auto* heap = memory->LookupHeap(a);
++    uint32_t prot = 0;
++    if (!heap || !heap->QueryProtect(a, &prot) ||
++        !(prot & kMemoryProtectRead))
++      return false;
++    *v = xe::load_and_swap<uint32_t>(memory->TranslateVirtual(a));
++    return true;
++  };
++  std::unordered_map<uint32_t, uint64_t> self;
++  std::unordered_map<uint64_t, uint64_t> with_lr;
++  std::unordered_map<uint32_t, uint64_t> in_xenia;
++  std::map<std::string, uint64_t> by_thread;
++  // per guest thread (its id and start address): samples, those in generated
++  // code, and its own function and in-Xenia LR counts
++  struct PerThread {
++    uint32_t start = 0;
++    uint64_t samples = 0, generated = 0;
++    std::unordered_map<uint32_t, uint64_t> self, xenia_lr;
++  };
++  std::map<uint32_t, PerThread> per_thread;
++  uint64_t samples = 0, xenia_samples = 0;
++  const auto start = steady_clock::now();
++  auto next_pick = start;
++  auto next_report = start + std::chrono::seconds(10);
++  const auto cpu_of = [](HANDLE h) {
++    FILETIME c, e, k, u;
++    if (!GetThreadTimes(h, &c, &e, &k, &u)) return uint64_t(0);
++    return (uint64_t(k.dwHighDateTime) << 32 | k.dwLowDateTime) +
++           (uint64_t(u.dwHighDateTime) << 32 | u.dwLowDateTime);
++  };
++  for (;;) {
++    std::this_thread::sleep_for(
++        std::chrono::milliseconds(std::max(1, int(cvars::guest_profile_ms))));
++    if (std::chrono::duration<double>(steady_clock::now() - start).count() <
++        cvars::guest_profile_start)
++      continue;
++    auto* kernel_state = emulator_->kernel_state();
++    auto* processor = emulator_->processor();
++    if (!kernel_state || !processor || !processor->backend()) continue;
++    auto* code_cache = processor->backend()->code_cache();
++    const auto now = steady_clock::now();
++    if (now >= next_pick) {
++      next_pick = now + std::chrono::milliseconds(100);
++      busy.clear();
++      for (auto& t : kernel_state->object_table()
++                         ->GetObjectsByType<kernel::XThread>()) {
++        if (!t->is_guest_thread() || !t->thread()) continue;
++        HANDLE h = HANDLE(t->thread()->native_handle());
++        const uint64_t cpu = cpu_of(h);
++        uint64_t& last = last_cpu[t->thread_id()];
++        if (cpu != last) busy.push_back({t, h});
++        last = cpu;
++      }
++      rips.resize(busy.size());
++      lrs.resize(busy.size());
++      fns.resize(busy.size());
++      sps.resize(busy.size());
++      chains.resize(busy.size() * kDepth);
++    }
++    if (busy.empty()) continue;
++    {
++      auto lock = global_critical_region::AcquireDirect();
++      for (size_t i = 0; i < busy.size(); i++) {
++        rips[i] = 0;
++        if (SuspendThread(busy[i].handle) == DWORD(-1)) continue;
++        alignas(16) CONTEXT ctx;
++        ctx.ContextFlags = CONTEXT_CONTROL;
++        if (GetThreadContext(busy[i].handle, &ctx)) rips[i] = ctx.Rip;
++        lrs[i] = uint32_t(busy[i].thread->thread_state()->context()->lr);
++        sps[i] = uint32_t(busy[i].thread->thread_state()->context()->r[1]);
++        ResumeThread(busy[i].handle);
++      }
++      // the guest back chain: [sp] = the caller's sp, [caller's sp + 4] =
++      // the LR it saved (xSDK code and the Wii U guest alike)
++      for (size_t i = 0; i < busy.size(); i++) {
++        uint32_t* chain = &chains[i * kDepth];
++        std::fill(chain, chain + kDepth, 0u);
++        uint32_t sp = sps[i];
++        for (int k = 0; k < kDepth; k++) {
++          uint32_t next = 0, lr = 0;
++          if (!read32(sp, &next) || next <= sp || next - sp > 0x100000 ||
++              !read32(next + 4, &lr))
++            break;
++          chain[k] = lr;
++          sp = next;
++        }
++      }
++      for (size_t i = 0; i < busy.size(); i++) {
++        auto* fn = rips[i] ? code_cache->LookupFunction(rips[i]) : nullptr;
++        fns[i] = fn ? fn->address() : 0;
++      }
++    }
++    for (size_t i = 0; i < busy.size(); i++) {
++      if (!rips[i]) continue;
++      samples++;
++      by_thread[busy[i].thread->name()]++;
++      {
++        PerThread& pt = per_thread[busy[i].thread->thread_id()];
++        pt.start = busy[i].thread->creation_params()->start_address;
++        pt.samples++;
++        if (fns[i]) {
++          pt.generated++;
++          pt.self[fns[i]]++;
++        } else {
++          pt.xenia_lr[lrs[i]]++;
++        }
++      }
++      {
++        // the chain: where it is (function, or 0 in Xenia), the LR, then
++        // the saved LRs
++        std::vector<uint32_t> key;
++        key.reserve(kDepth + 2);
++        key.push_back(fns[i]);
++        key.push_back(lrs[i]);
++        for (int k = 0; k < kDepth && chains[i * kDepth + k]; k++)
++          key.push_back(chains[i * kDepth + k]);
++        by_chain[key]++;
++      }
++      if (fns[i]) {
++        self[fns[i]]++;
++        with_lr[uint64_t(fns[i]) << 32 | lrs[i]]++;
++      } else {
++        xenia_samples++;
++        in_xenia[lrs[i]]++;
++      }
++    }
++    if (now < next_report) continue;
++    next_report = now + std::chrono::seconds(10);
++    FILE* f = xe::filesystem::OpenFile(cvars::guest_profile, "wb");
++    if (!f) continue;
++    const double secs =
++        std::chrono::duration<double>(now - start).count();
++    std::fprintf(f,
++                 "%.0f s: %llu samples of busy guest threads, %llu of them "
++                 "in Xenia (outside generated code)\n",
++                 secs, (unsigned long long)samples,
++                 (unsigned long long)xenia_samples);
++    const auto top = [&](auto& m, const char* title, int n, auto print) {
++      std::vector<std::pair<uint64_t, uint64_t>> v;
++      for (auto& [k, c] : m) v.push_back({uint64_t(k), c});
++      std::sort(v.begin(), v.end(),
++                [](auto& a, auto& b) { return a.second > b.second; });
++      std::fprintf(f, "%s\n", title);
++      for (int i = 0; i < n && i < int(v.size()); i++) {
++        std::fprintf(f, "  %8llu %5.1f%% ", (unsigned long long)v[i].second,
++                     100.0 * v[i].second / std::max<uint64_t>(1, samples));
++        print(v[i].first);
++      }
++    };
++    top(self, "guest functions (self):", 80,
++        [&](uint64_t k) { std::fprintf(f, "fn %08X\n", uint32_t(k)); });
++    top(with_lr, "guest functions with their LR:", 80, [&](uint64_t k) {
++      std::fprintf(f, "fn %08X lr %08X\n", uint32_t(k >> 32), uint32_t(k));
++    });
++    top(in_xenia, "in Xenia, by guest LR:", 40,
++        [&](uint64_t k) { std::fprintf(f, "lr %08X\n", uint32_t(k)); });
++    {
++      std::vector<std::pair<uint64_t, const std::vector<uint32_t>*>> v;
++      for (auto& [k, c] : by_chain) v.push_back({c, &k});
++      std::sort(v.begin(), v.end(),
++                [](auto& a, auto& b) { return a.first > b.first; });
++      std::fprintf(f, "stacks (fn, lr, saved lrs):\n");
++      for (int i = 0; i < 400 && i < int(v.size()); i++) {
++        std::fprintf(f, "  %8llu %5.1f%%", (unsigned long long)v[i].first,
++                     100.0 * v[i].first / std::max<uint64_t>(1, samples));
++        for (uint32_t a : *v[i].second) std::fprintf(f, " %08X", a);
++        std::fprintf(f, "\n");
++      }
++    }
++    {
++      std::vector<std::pair<uint32_t, const PerThread*>> v;
++      for (auto& [id, pt] : per_thread) v.push_back({id, &pt});
++      std::sort(v.begin(), v.end(), [](auto& a, auto& b) {
++        return a.second->samples > b.second->samples;
++      });
++      std::fprintf(f, "per thread:\n");
++      for (int i = 0; i < 16 && i < int(v.size()); i++) {
++        const PerThread& pt = *v[i].second;
++        std::fprintf(f,
++                     "thread %08X start %08X: %llu samples, %llu in "
++                     "generated code\n",
++                     v[i].first, pt.start, (unsigned long long)pt.samples,
++                     (unsigned long long)pt.generated);
++        const auto list = [&](const std::unordered_map<uint32_t, uint64_t>& m,
++                              const char* tag, int n) {
++          std::vector<std::pair<uint32_t, uint64_t>> s(m.begin(), m.end());
++          std::sort(s.begin(), s.end(),
++                    [](auto& a, auto& b) { return a.second > b.second; });
++          for (int k = 0; k < n && k < int(s.size()); k++)
++            std::fprintf(f, "  %8llu %5.1f%% %s %08X\n",
++                         (unsigned long long)s[k].second,
++                         100.0 * s[k].second / std::max<uint64_t>(1, pt.samples),
++                         tag, s[k].first);
++        };
++        list(pt.self, "fn", 14);
++        list(pt.xenia_lr, "in Xenia, lr", 6);
++      }
++    }
++    std::fprintf(f, "threads:\n");
++    for (auto& [name, c] : by_thread)
++      std::fprintf(f, "  %8llu %5.1f%% %s\n", (unsigned long long)c,
++                   100.0 * c / std::max<uint64_t>(1, samples), name.c_str());
++    std::fclose(f);
++  }
++}
++#endif
++
+ void EmulatorWindow::ExportScreenshot(const xe::ui::RawImage& image) {
+   auto t = std::time(nullptr);
+ 
+diff --git a/src/xenia/app/emulator_window.h b/src/xenia/app/emulator_window.h
+index cc085b60c..224d9605a 100644
+--- a/src/xenia/app/emulator_window.h
++++ b/src/xenia/app/emulator_window.h
+@@ -60,6 +60,12 @@ class EmulatorWindow {
+       uint32_t height);
+ 
+   std::unique_ptr<xe::threading::Thread> Gamepad_HotKeys_Listener;
++  // test runs: --capture_every saves the guest output as PNGs from this thread
++  std::unique_ptr<xe::threading::Thread> auto_capture_thread_;
++  void AutoCaptureLoop();
++  // test runs: --guest_profile samples the busy guest threads from this thread
++  std::unique_ptr<xe::threading::Thread> guest_profile_thread_;
++  void GuestProfileLoop();
+ 
+   int32_t selected_title_index = -1;
+ 
+diff --git a/src/xenia/base/arena.cc b/src/xenia/base/arena.cc
+index a01122acc..be79586e6 100644
+--- a/src/xenia/base/arena.cc
++++ b/src/xenia/base/arena.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "xenia/base/arena.h"
+ 
++#include <algorithm>
+ #include <cstring>
+ 
+ #include "xenia/base/assert.h"
+@@ -57,21 +58,25 @@ void* Arena::Alloc(size_t size, size_t align) {
+     return (align - deviation) & mask;
+   };
+ 
++  // botw360 fork: a request bigger than the chunk size (the offset lists of a
++  // guest function of more than a million instructions) gets a chunk of its
++  // own size instead of running past the end of a normal one.
++  const size_t need = size + align + 4_KiB;
+   if (active_chunk_) {
+     if (active_chunk_->capacity - active_chunk_->offset <
+         size + get_padding() + 4_KiB) {
+       Chunk* next = active_chunk_->next;
+-      if (!next) {
+-        assert_true(size + get_padding() < chunk_size_,
+-                    "need to support larger chunks");
+-        next = new Chunk(chunk_size_);
+-        active_chunk_->next = next;
++      if (!next || next->capacity < need) {
++        Chunk* fresh = new Chunk(std::max(chunk_size_, need));
++        fresh->next = next;
++        active_chunk_->next = fresh;
++        next = fresh;
+       }
+       next->offset = 0;
+       active_chunk_ = next;
+     }
+   } else {
+-    head_chunk_ = active_chunk_ = new Chunk(chunk_size_);
++    head_chunk_ = active_chunk_ = new Chunk(std::max(chunk_size_, need));
+   }
+ 
+   active_chunk_->offset += get_padding();
+diff --git a/src/xenia/cpu/backend/code_cache_base.h b/src/xenia/cpu/backend/code_cache_base.h
+index 9477cc7a8..9bf9b2d28 100644
+--- a/src/xenia/cpu/backend/code_cache_base.h
++++ b/src/xenia/cpu/backend/code_cache_base.h
+@@ -175,6 +175,11 @@ class CodeCacheBase : public CodeCache {
+           generated_code_write_base_ + generated_code_offset_;
+ 
+       size_t high_mark = generated_code_offset_;
++      if (high_mark > kGeneratedCodeSize) {
++        XELOGE("Code cache full: {} MB of generated code", high_mark >> 20);
++        xe::FlushLog();
++        std::abort();
++      }
+ 
+       generated_code_map_.emplace_back(
+           (uint64_t(code_execute_address - generated_code_execute_base_)
+@@ -271,7 +276,9 @@ class CodeCacheBase : public CodeCache {
+  protected:
+   static constexpr size_t kIndirectionTableSize = 0x1FFFFFFF;
+   static constexpr uintptr_t kIndirectionTableBase = 0x80000000;
+-  static constexpr size_t kGeneratedCodeSize = 0x0FFFFFFF;
++  // botw360: 1 GB (0xA0000000-0xDFFFFFFF, below 4 GB for the 32-bit indirection entries): a 150 MB guest image
++  // filled the stock 256 MB in 150 s. Thread contexts sit at (n << 32) | 0xE0000000 with n >= 0x40, above it.
++  static constexpr size_t kGeneratedCodeSize = 0x3FFFFFFF;
+   static constexpr uintptr_t kGeneratedCodeExecuteBase = 0xA0000000;
+   static const uintptr_t kGeneratedCodeWriteBase =
+       kGeneratedCodeExecuteBase + kGeneratedCodeSize + 1;
+diff --git a/src/xenia/cpu/compiler/passes/control_flow_simplification_pass.cc b/src/xenia/cpu/compiler/passes/control_flow_simplification_pass.cc
+index 08ac84998..74156fa20 100644
+--- a/src/xenia/cpu/compiler/passes/control_flow_simplification_pass.cc
++++ b/src/xenia/cpu/compiler/passes/control_flow_simplification_pass.cc
+@@ -9,6 +9,8 @@
+ 
+ #include "xenia/cpu/compiler/passes/control_flow_simplification_pass.h"
+ 
++#include <vector>
++
+ #include "xenia/base/profiling.h"
+ #include "xenia/cpu/backend/backend.h"
+ #include "xenia/cpu/compiler/compiler.h"
+@@ -43,11 +45,16 @@ bool ControlFlowSimplificationPass::Run(HIRBuilder* builder) {
+     block = next_block;
+   }
+ 
+-  // Walk backwards and merge blocks if possible.
+-  bool merged_any = false;
+-  block = builder->last_block();
++  // Merge each block into the one before it where possible. Whether a pair
++  // can merge depends only on the graph as it is before any merge (the right
++  // block's incoming edges and the left block's last instruction), so the
++  // pairs are picked first and merged walking forwards: each instruction moves
++  // once. Merging while walking backwards moved the growing right block again
++  // at every step (quadratic in the length of a chain of fall-through blocks:
++  // most of the JIT time on large recompiled functions).
++  std::vector<Block*> mergeable;
++  block = builder->first_block();
+   while (block) {
+-    auto prev_block = block->prev;
+     constexpr uint32_t expected = Edge::DOMINATES | Edge::UNCONDITIONAL;
+     if (block->incoming_edge_head &&
+         (block->incoming_edge_head->flags & expected) == expected) {
+@@ -57,11 +64,13 @@ bool ControlFlowSimplificationPass::Run(HIRBuilder* builder) {
+       if (block->prev == block->incoming_edge_head->src &&
+           block->prev->instr_tail &&
+           !(block->prev->instr_tail->opcode->flags & OPCODE_FLAG_VOLATILE)) {
+-        builder->MergeAdjacentBlocks(block->prev, block);
+-        merged_any = true;
++        mergeable.push_back(block);
+       }
+     }
+-    block = prev_block;
++    block = block->next;
++  }
++  for (Block* right : mergeable) {
++    builder->MergeAdjacentBlocks(right->prev, right);
+   }
+ 
+   return true;
+diff --git a/src/xenia/cpu/ppc/ppc_scanner.cc b/src/xenia/cpu/ppc/ppc_scanner.cc
+index 47193c5ed..3ca6d43e2 100644
+--- a/src/xenia/cpu/ppc/ppc_scanner.cc
++++ b/src/xenia/cpu/ppc/ppc_scanner.cc
+@@ -9,6 +9,14 @@
+ 
+ #include "xenia/cpu/ppc/ppc_scanner.h"
+ 
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++#include <vector>
++
++#include "xenia/base/cvar.h"
++#include "xenia/base/filesystem.h"
+ #include "xenia/base/logging.h"
+ #include "xenia/base/memory.h"
+ #include "xenia/base/profiling.h"
+@@ -25,10 +33,73 @@
+   } while (false)
+ #endif
+ 
++DEFINE_path(function_map, "",
++            "botw360 fork: guest function bounds (B3FM file: u32 count, then "
++            "u32 start/end-exclusive pairs, little-endian, sorted) used "
++            "instead of the scanner's guess for the functions it lists.",
++            "CPU");
++DEFINE_uint32(scan_tail_call_distance, 0,
++              "botw360 fork: a forward unconditional branch further than "
++              "this many bytes ends the function being scanned (a tail call; "
++              "0 = off). Keeps functions with no --function_map entry from "
++              "running on through other functions.",
++              "CPU");
++
+ namespace xe {
+ namespace cpu {
+ namespace ppc {
+ 
++namespace {
++// --function_map, loaded on first use: (start, end exclusive) by start.
++const std::vector<std::pair<uint32_t, uint32_t>>& FunctionMap() {
++  static std::vector<std::pair<uint32_t, uint32_t>> map;
++  static std::once_flag once;
++  std::call_once(once, [] {
++    if (cvars::function_map.empty()) {
++      return;
++    }
++    FILE* f = xe::filesystem::OpenFile(cvars::function_map, "rb");
++    char magic[4] = {};
++    uint32_t count = 0;
++    if (!f || fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "B3FM", 4) ||
++        fread(&count, 4, 1, f) != 1) {
++      XELOGE("function_map: cannot read {}",
++             xe::path_to_utf8(cvars::function_map));
++      if (f) {
++        fclose(f);
++      }
++      return;
++    }
++    map.resize(count);
++    if (fread(map.data(), 8, count, f) != count) {
++      XELOGE("function_map: {} is cut short",
++             xe::path_to_utf8(cvars::function_map));
++      map.clear();
++    }
++    fclose(f);
++    XELOGI("function_map: {} guest functions from {}", map.size(),
++           xe::path_to_utf8(cvars::function_map));
++  });
++  return map;
++}
++
++// The end (inclusive, last instruction) of the listed function holding the
++// address, or 0.
++uint32_t MappedEnd(uint32_t address) {
++  const auto& map = FunctionMap();
++  auto it = std::upper_bound(
++      map.begin(), map.end(), address,
++      [](uint32_t a, const std::pair<uint32_t, uint32_t>& e) {
++        return a < e.first;
++      });
++  if (it == map.begin()) {
++    return 0;
++  }
++  --it;
++  return address < it->second ? it->second - 4 : 0;
++}
++}  // namespace
++
+ PPCScanner::PPCScanner(PPCFrontend* frontend) : frontend_(frontend) {}
+ 
+ PPCScanner::~PPCScanner() {}
+@@ -56,6 +127,11 @@ bool PPCScanner::Scan(GuestFunction* function, FunctionDebugInfo* debug_info) {
+ 
+   uint32_t start_address = static_cast<uint32_t>(function->address());
+   uint32_t end_address = static_cast<uint32_t>(function->end_address());
++  if (const uint32_t mapped = MappedEnd(start_address)) {
++    // botw360 fork: the build's own symbol says where it ends
++    function->set_end_address(mapped);
++    return true;
++  }
+   uint32_t address = start_address;
+   uint32_t furthest_target = start_address;
+   size_t blocks_found = 0;
+@@ -198,6 +274,15 @@ bool PPCScanner::Scan(GuestFunction* function, FunctionDebugInfo* debug_info) {
+         }
+         */
+ 
++        // botw360 fork: a forward branch further than any function is long
++        // is a tail call (GCC emits them as plain b)
++        if (!ends_fn && cvars::scan_tail_call_distance && target > address &&
++            target - address > cvars::scan_tail_call_distance &&
++            furthest_target <= address) {
++          LOGPPC("function end {:08X} (far forward b)", address);
++          ends_fn = true;
++        }
++
+         if (!ends_fn && !IsRestGprLr(target)) {
+           furthest_target = std::max(furthest_target, target);
+ 
+diff --git a/src/xenia/cpu/ppc/ppc_translator.cc b/src/xenia/cpu/ppc/ppc_translator.cc
+index 48f409df5..690002c76 100644
+--- a/src/xenia/cpu/ppc/ppc_translator.cc
++++ b/src/xenia/cpu/ppc/ppc_translator.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "xenia/cpu/ppc/ppc_translator.h"
+ 
++#include "xenia/base/logging.h"
+ #include "xenia/base/assert.h"
+ #include "xenia/base/byte_order.h"
+ #include "xenia/base/cvar.h"
+@@ -212,6 +213,13 @@ bool PPCTranslator::Translate(GuestFunction* function,
+   if (!scanner_->Scan(function, debug_info.get())) {
+     return false;
+   }
++  // botw360 fork: very large functions are slow to translate and were past
++  // what the HIR builder's arena took; name them in the log.
++  if (function->end_address() - function->address() >= 256 * 1024) {
++    XELOGW("Translating a large guest function {:08X}-{:08X} ({} KB)",
++           function->address(), function->end_address(),
++           (function->end_address() - function->address()) / 1024);
++  }
+ 
+   // Setup trace data, if needed.
+   if (debug_info_flags & DebugInfoFlags::kDebugInfoTraceFunctions) {
+diff --git a/src/xenia/cpu/xex_module.cc b/src/xenia/cpu/xex_module.cc
+index 461bcc5cc..abf5f745a 100644
+--- a/src/xenia/cpu/xex_module.cc
++++ b/src/xenia/cpu/xex_module.cc
+@@ -36,6 +36,10 @@ DEFINE_bool(disable_instruction_infocache, false,
+             "Disables caching records of called instructions/mmio accesses.",
+             "CPU");
+ 
++DEFINE_bool(writable_code_pages, false,
++            "xSDK titles: code pages writable as on the console, where xsdk's .jit image pool takes written code "
++            "(read-only data stays read-only).",
++            "CPU");
+ DEFINE_bool(writable_code_segments, false,
+             "Enables a program to write to its own code segments in memory.",
+             "CPU");
+@@ -1170,7 +1174,9 @@ bool XexModule::LoadContinue() {
+       case XEX_SECTION_CODE:
+       case XEX_SECTION_READONLY_DATA:
+         heap->Protect(address, size,
+-                      cvars::writable_code_segments
++                      cvars::writable_code_segments ||
++                              (cvars::writable_code_pages &&
++                               desc.info == XEX_SECTION_CODE)
+                           ? kMemoryProtectRead | kMemoryProtectWrite
+                           : kMemoryProtectRead);
+         break;
+diff --git a/src/xenia/emulator.cc b/src/xenia/emulator.cc
+index 5016c0a90..e656eb2ad 100644
+--- a/src/xenia/emulator.cc
++++ b/src/xenia/emulator.cc
+@@ -1361,6 +1361,93 @@ const std::filesystem::path Emulator::ShowDiscPicker(
+   return path;
+ }
+ 
++// botw360 fork. The console's kernel calls the handler set with RtlSetVectoredExceptionHandler on the faulting thread,
++// r3 pointing to { record, context }: the record is an EXCEPTION_RECORD (code, flags, nested record, address,
++// parameter count, parameters: read 0 / write 1, then the address), the context holds IAR at 0x08, LR at 0x0C and
++// r0-r31 as doublewords from 0x18. Both are built on the guest stack below the faulting frame; the guest context is
++// saved around the call and put back whole, so the faulting host instruction runs again unchanged when the handler
++// returns EXCEPTION_CONTINUE_EXECUTION (-1), typically after committing the page.
++bool Emulator::DeliverGuestAccessViolation(Exception* ex) {
++  if (!kernel_state_) {
++    return false;
++  }
++  const uint32_t handler = kernel_state_->vectored_exception_handler();
++  if (!handler) {
++    return false;
++  }
++  static thread_local bool in_handler = false;
++  if (in_handler) {
++    return false;  // the handler itself faulted: a crash, reported as one
++  }
++  const uint64_t membase =
++      reinterpret_cast<uint64_t>(memory_->virtual_membase());
++  const uint64_t fault = ex->fault_address();
++  if (fault < membase || fault >= membase + 0x100000000ull) {
++    return false;
++  }
++  const uint32_t guest_address =
++      memory_->HostToGuestVirtual(reinterpret_cast<void*>(fault));
++  auto current_thread = kernel::XThread::GetCurrentThread();
++  if (!current_thread) {
++    return false;
++  }
++  auto thread_state = current_thread->thread_state();
++  auto context = thread_state->context();
++
++  uint32_t iar = 0;
++  auto code_cache = processor()->backend()->code_cache();
++  if (auto fn = code_cache->LookupFunction(ex->pc())) {
++    iar = fn->MapMachineCodeToGuestAddress(ex->pc());
++  }
++  const bool write = ex->access_violation_operation() ==
++                     Exception::AccessViolationOperation::kWrite;
++
++  auto saved = std::make_unique<cpu::ppc::PPCContext>(*context);
++  const uint32_t sp = static_cast<uint32_t>(context->r[1]);
++  const uint32_t base = (sp - 0x1000u) & ~0xFu;
++  const uint32_t pointers = base, record = base + 0x10,
++                 guest_context = base + 0x80;
++  auto w32 = [&](uint32_t a, uint32_t v) {
++    xe::store_and_swap<uint32_t>(memory_->TranslateVirtual(a), v);
++  };
++  std::memset(memory_->TranslateVirtual(base), 0, 0x400);
++  w32(record + 0x00, 0xC0000005u);  // STATUS_ACCESS_VIOLATION
++  w32(record + 0x0C, iar);
++  w32(record + 0x10, 2);
++  w32(record + 0x14, write ? 1u : 0u);
++  w32(record + 0x18, guest_address);
++  w32(guest_context + 0x08, iar);
++  w32(guest_context + 0x0C, static_cast<uint32_t>(context->lr));
++  for (int i = 0; i < 32; ++i) {
++    xe::store_and_swap<uint64_t>(
++        memory_->TranslateVirtual(guest_context + 0x18 + 8 * i),
++        context->r[i]);
++  }
++  w32(pointers + 0, record);
++  w32(pointers + 4, guest_context);
++  // the handler's frames go below everything built here, with a back chain
++  // to the faulting frame
++  const uint32_t handler_sp = base - 0x100u;
++  w32(handler_sp, sp);
++  context->r[1] = handler_sp;
++
++  in_handler = true;
++  uint64_t args[] = {pointers, pointers, 0, 0};
++  const int32_t result = static_cast<int32_t>(
++      processor()->Execute(thread_state, handler, args, xe::countof(args)));
++  in_handler = false;
++  *context = *saved;
++  if (result != -1) {
++    XELOGE(
++        "Guest exception handler {:08X} did not continue the {} of {:08X} at "
++        "{:08X} (returned {:08X})",
++        handler, write ? "write" : "read", guest_address, iar,
++        static_cast<uint32_t>(result));
++    return false;
++  }
++  return true;
++}
++
+ bool Emulator::ExceptionCallbackThunk(Exception* ex, void* data) {
+   return reinterpret_cast<Emulator*>(data)->ExceptionCallback(ex);
+ }
+@@ -1386,6 +1473,11 @@ bool Emulator::ExceptionCallback(Exception* ex) {
+     return false;
+   }
+ 
++  if (ex->code() == Exception::Code::kAccessViolation &&
++      DeliverGuestAccessViolation(ex)) {
++    return true;
++  }
++
+   // Within range. Dump information into the log before pausing, Pause() can
+   // block (e.g. waiting on the GPU/audio systems) and the dump would be lost.
+   auto current_thread = kernel::XThread::GetCurrentThread();
+diff --git a/src/xenia/emulator.h b/src/xenia/emulator.h
+index 3063cba53..61360f28f 100644
+--- a/src/xenia/emulator.h
++++ b/src/xenia/emulator.h
+@@ -325,6 +325,9 @@ class Emulator {
+   static void SetPersistentEmulatorFlags(uint64_t new_flags);
+   static bool ExceptionCallbackThunk(Exception* ex, void* data);
+   bool ExceptionCallback(Exception* ex);
++  // botw360 fork: an access violation in title code, handed to the title's
++  // vectored exception handler; true when it said to continue execution.
++  bool DeliverGuestAccessViolation(Exception* ex);
+ 
+   void AddGameConfigLoadCallback(GameConfigLoadCallback* callback);
+   void RemoveGameConfigLoadCallback(GameConfigLoadCallback* callback);
+diff --git a/src/xenia/kernel/kernel_state.h b/src/xenia/kernel/kernel_state.h
+index a2de9f0bd..1ec26ccd9 100644
+--- a/src/xenia/kernel/kernel_state.h
++++ b/src/xenia/kernel/kernel_state.h
+@@ -10,6 +10,7 @@
+ #ifndef XENIA_KERNEL_KERNEL_STATE_H_
+ #define XENIA_KERNEL_KERNEL_STATE_H_
+ 
++#include <atomic>
+ #include <bitset>
+ #include <condition_variable>
+ #include <functional>
+@@ -181,6 +182,20 @@ class KernelState {
+ 
+   xex2_opt_execution_info* GetExecutionInfo() const;
+   uint32_t title_id() const;
++
++  // botw360 fork: the title's vectored exception handler (xboxkrnl
++  // RtlSetVectoredExceptionHandler), 0 when none.
++  uint32_t vectored_exception_handler() const {
++    return vectored_exception_handler_.load(std::memory_order_acquire);
++  }
++  void set_vectored_exception_handler(uint32_t handler) {
++    vectored_exception_handler_.store(handler, std::memory_order_release);
++  }
++
++ private:
++  std::atomic<uint32_t> vectored_exception_handler_{0};
++
++ public:
+   bool is_title_open() const;
+   const std::unique_ptr<xam::SpaInfo> title_xdbf() const;
+   const std::unique_ptr<xam::SpaInfo> module_xdbf(
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.cc
+index d4bf50fc4..67a750081 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.cc
+@@ -857,16 +857,23 @@ void RtlGetStackLimits_entry(lpdword_t out_end, lpdword_t out_base,
+ }
+ DECLARE_XBOXKRNL_EXPORT1(RtlGetStackLimits, kNone, kImplemented);
+ 
+-void RtlSetVectoredExceptionHandler_entry(dword_t first, dword_t handler_ptr) {
+-  XELOGD("RtlSetVectoredExceptionHandler({}, {:08X})", uint32_t(first),
++// botw360 fork: one handler (the last set), called for access violations in title code by
++// Emulator::DeliverGuestAccessViolation the way the console's kernel calls it.
++dword_result_t RtlSetVectoredExceptionHandler_entry(dword_t first,
++                                                    dword_t handler_ptr) {
++  XELOGI("RtlSetVectoredExceptionHandler({}, {:08X})", uint32_t(first),
+          uint32_t(handler_ptr));
++  kernel_state()->set_vectored_exception_handler(handler_ptr);
++  return uint32_t(handler_ptr);
+ }
+-DECLARE_XBOXKRNL_EXPORT1(RtlSetVectoredExceptionHandler, kNone, kStub);
++DECLARE_XBOXKRNL_EXPORT1(RtlSetVectoredExceptionHandler, kNone, kImplemented);
+ 
+ void RtlClearVectoredExceptionHandler_entry() {
+-  XELOGD("RtlClearVectoredExceptionHandler()");
++  XELOGI("RtlClearVectoredExceptionHandler()");
++  kernel_state()->set_vectored_exception_handler(0);
+ }
+-DECLARE_XBOXKRNL_EXPORT1(RtlClearVectoredExceptionHandler, kNone, kStub);
++DECLARE_XBOXKRNL_EXPORT1(RtlClearVectoredExceptionHandler, kNone,
++                         kImplemented);
+ 
+ }  // namespace xboxkrnl
+ }  // namespace kernel
+diff --git a/src/xenia/ui/windowed_app_main_win.cc b/src/xenia/ui/windowed_app_main_win.cc
+index b1ff57114..aa2baed47 100644
+--- a/src/xenia/ui/windowed_app_main_win.cc
++++ b/src/xenia/ui/windowed_app_main_win.cc
+@@ -21,6 +21,13 @@
+ 
+ #include <Psapi.h>
+ 
++#include "xenia/base/host_thread_context.h"
++#include "xenia/base/logging.h"
++#include "xenia/cpu/processor.h"
++#include "xenia/cpu/stack_walker.h"
++
++DECLARE_bool(headless);
++
+ DEFINE_bool(enable_console, false, "Open a console window with the main window",
+             "Logging");
+ 
+@@ -291,6 +298,42 @@ static ExceptionInfoCategoryHandler host_exception_category_handlers[] = {
+     exception_ntstatus_error_handle, exception_cerror_handle,
+     thread_name_handle};
+ 
++// botw360 fork: the faulting thread's stack in the log, host frames by symbol and guest frames by PPC address, so a
++// crash in emulator code reached from a title (a kernel export, a JIT helper) names both sides.
++static void LogCrashStack(_EXCEPTION_POINTERS* ep) {
++#if XE_ARCH_AMD64
++  auto* ks = xe::kernel::kernel_state();
++  if (!ks || !ks->processor() || !ks->processor()->stack_walker()) {
++    return;
++  }
++  auto* walker = ks->processor()->stack_walker();
++  const CONTEXT& c = *ep->ContextRecord;
++  xe::HostThreadContext hc{};
++  hc.rip = c.Rip;
++  hc.eflags = c.EFlags;
++  std::memcpy(hc.int_registers, &c.Rax, sizeof(hc.int_registers));
++  std::memcpy(hc.xmm_registers, &c.Xmm0, sizeof(hc.xmm_registers));
++  uint64_t pcs[64];
++  const size_t n =
++      walker->CaptureStackTrace(GetCurrentThread(), pcs, 0, 64, &hc, nullptr);
++  static xe::cpu::StackFrame frames[64];
++  if (!n || !walker->ResolveStack(pcs, frames, n)) {
++    XELOGE("crash stack: not captured");
++    return;
++  }
++  for (size_t i = 0; i < n; ++i) {
++    const auto& f = frames[i];
++    if (f.type == xe::cpu::StackFrame::Type::kGuest) {
++      XELOGE("  #{:02} guest {:08X} (function {:08X})", i, f.guest_pc,
++             f.guest_symbol.function ? f.guest_symbol.function->address()
++                                     : 0u);
++    } else {
++      XELOGE("  #{:02} host {:016X} {}", i, f.host_pc, f.host_symbol.name);
++    }
++  }
++#endif
++}
++
+ LONG _UnhandledExceptionFilter(_EXCEPTION_POINTERS* ExceptionInfo) {
+   HostExceptionReport report{ExceptionInfo};
+   for (auto&& handler : host_exception_category_handlers) {
+@@ -302,6 +345,25 @@ LONG _UnhandledExceptionFilter(_EXCEPTION_POINTERS* ExceptionInfo) {
+       report.AddString("<Nested Exception Encountered>\n");
+     }
+   }
++  XELOGE("Unhandled host exception:\n{}", report.Report_Scratchbuffer);
++  if (ExceptionInfo->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
++      ExceptionInfo->ExceptionRecord->NumberParameters >= 2) {
++    XELOGE("  access: {} at host {:016X}",
++           ExceptionInfo->ExceptionRecord->ExceptionInformation[0] ? "write"
++                                                                    : "read",
++           ExceptionInfo->ExceptionRecord->ExceptionInformation[1]);
++  }
++  __try {
++    LogCrashStack(ExceptionInfo);
++  } __except (EXCEPTION_EXECUTE_HANDLER) {
++    XELOGE("crash stack: nested exception while walking");
++  }
++  xe::FlushLog();
++  // headless (test runs on a hidden desktop): no dialog nobody can close, the process ends with the exception code
++  if (cvars::headless) {
++    TerminateProcess(GetCurrentProcess(),
++                     ExceptionInfo->ExceptionRecord->ExceptionCode);
++  }
+   report.DisplayExceptionMessage();
+ 
+   return EXCEPTION_CONTINUE_SEARCH;
+-- 
+2.56.0.windows.2
+

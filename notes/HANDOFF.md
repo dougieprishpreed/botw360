@@ -2,6 +2,48 @@
 
 Read this first. docs/ARCHITECTURE.md explains the design; docs/BUILDING.md has the build steps.
 
+## Hibernation (2026-12-18)
+
+The user put the project on hold after the sixth candidate's console test: "it got into booting but was stuck for
+minutes at a black screen". Its log (`work/console-logs/candidate6.default.log`) shows:
+- the 96 MB pool taken, 145 MB free after the loader;
+- the renderer presenting at 111 s;
+- frames counting at about 9 a second: 815 at 190 s, guest touched 409 MB, GPU pool 37 of 96 MB, nothing past it;
+- the pager at 70 MB resident with 174 MB in the swap file.
+
+So it was still in the boot loading phase when it was switched off. Those frames are black on the test host too
+(the game's own loading pane), and the run was slow rather than stopped. Paging cost (swap restores of 31-36 ms each
+on USB in the fifth candidate) is the first thing to measure on a restart.
+
+What was kept (everything else, all made from the game data or rebuildable, was deleted):
+- This repository, with three commits not pushed (fourth to sixth candidates).
+- `game/`: `JWUDTool-0.4.jar`, `common.key`, `game.key` (what `360convert` needs to decrypt the disc image again).
+- `work/console-logs` (the console's logs of candidates 4-6), `work/scripts` (the session's helper scripts:
+  `xbuild.sh`, `run_host.sh`, the Xenia wrappers), and `work/cover-gameplay.bin` (the coverage that chose the
+  console's resident code: `BOTW360_RESIDENT`).
+- The user's own game data: `D:\roms\Nintendo - Wii U` (base `.wux`, `UPDATE DATA (v208)`, `DLC (USA)`; the update and
+  DLC there matched the deleted copies file for file).
+- The Xenia fork's changes: `tools/xenia/fork` (docs/XENIA.md, "Rebuilding the fork").
+
+What was deleted:
+- `game/decrypted` and the update and DLC copies, and `work/game`.
+- The generated C++, the test runs, and the Xenia game folder, builds and logs.
+- `out/stage` and `deps/` (the reference clones).
+- `F:\downloads\temp\python\hermes\xenia-xsdk` and `xenia-tools`.
+- `/opt/botw360-xsdk` in WSL (builds, xSDK and vulkan4xenon checkouts, shader cache, swap file).
+- The staged candidate on the console drive (`E:\Apps\botw360`).
+
+To restart:
+1. Follow docs/BUILDING.md:
+   - `gamefiles.py link` from D:\roms (decrypt the `.wux` with 360convert or JWUDTool first);
+   - `recompile.py` for the host;
+   - `tools/build.sh host`;
+   - `fetch_deps.sh`;
+   - the console recompile with `BOTW360_RESIDENT=work\cover-gameplay.bin BOTW360_PAGED=1`;
+   - `work/scripts/xbuild.sh`.
+2. Rebuild the shader cache (BUILDING.md section 5) from a test-host run with `BOTW360_SPIRV_DUMP=1`.
+3. Stage with `tools/xsdk/stage.py` (BUILDING.md section 6).
+
 ## Where it stands (2026-12-18)
 
 - The recompiler covers all of v208's U-King.rpx: 201,784 functions, 9,346,146 instructions, 1,125 units.
